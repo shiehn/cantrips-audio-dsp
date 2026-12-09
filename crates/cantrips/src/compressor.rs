@@ -1,0 +1,766 @@
+//! A feed-forward peak compressor with a soft knee, hold and side-chain.
+//!
+//! The gain curve and the smoothing in decibels follow D. Giannoulis,
+//! M. Massberg and J. D. Reiss, "Digital Dynamic Range Compressor Design:
+//! A Tutorial and Analysis", J. Audio Eng. Soc. 60(6), 2012.
+//!
+//! - **Level** is the sample peak: 0 dBFS is a magnitude of 1.0.
+//! - **Attack** is the time for the gain reduction, in dB, to cover 63.2 % of
+//!   its change after a step up in level.
+//! - **Release** is the same measure after a step down, timed from the end of
+//!   the hold.
+//!
+//! The audio path uses only basic arithmetic. Its logarithm is the inverse
+//! hyperbolic tangent series and its exponential is the Taylor series, both
+//! after splitting off the power of two (M. Abramowitz and I. A. Stegun,
+//! "Handbook of Mathematical Functions", 1964, sections 4.1 and 4.2).
+
+use crate::math;
+use std::f64::consts::{LN_2, LOG2_10, LOG10_2, LOG10_E};
+use std::fmt;
+
+const MAX_CHANNELS: usize = 8;
+
+const THRESHOLD_DB: (f32, f32) = (-60.0, 0.0);
+const RATIO: (f32, f32) = (1.0, 20.0);
+const KNEE_DB: (f32, f32) = (0.0, 24.0);
+const ATTACK_MS: (f32, f32) = (0.1, 200.0);
+const RELEASE_MS: (f32, f32) = (10.0, 2000.0);
+const HOLD_MS: (f32, f32) = (0.0, 50.0);
+const OUTPUT_GAIN_DB: (f32, f32) = (-24.0, 24.0);
+const MIX_PERCENT: (f32, f32) = (0.0, 100.0);
+
+/// Frames handled per pass. This has no effect on the output.
+const CHUNK: usize = 64;
+/// Full buckets in the peak hold.
+const BUCKETS: usize = 8;
+/// The detector reads at most +40 dBFS.
+const MAX_PEAK: f32 = 100.0;
+/// -100 dBFS, which is below the knee at every setting.
+const MIN_PEAK: f32 = 1e-5;
+/// With no overshoot, a smoothed value below this many dB becomes 0.
+const SNAP_DB: f64 = 1e-5;
+
+/// Every bit of an `f32` except the sign.
+const MAGNITUDE_BITS: u32 = 0x7fff_ffff;
+/// The bits of infinity. Finite magnitudes are below this.
+const INFINITY_BITS: u32 = 0x7f80_0000;
+/// The bits of 1e-30. Smaller magnitudes count as silence.
+const TINY_BITS: u32 = 0x0da2_4260;
+/// The bits of the square root of 0.5.
+const SQRT_HALF_BITS: u32 = 0x3f35_04f3;
+
+/// Octaves per decibel.
+const LOG2_PER_DB: f64 = LOG2_10 / 20.0;
+/// Decibels per octave.
+const DB_PER_OCTAVE: f32 = (20.0 * LOG10_2) as f32;
+
+/// Scale of the logarithm series: `2 * atanh(z)` in decibels.
+const ATANH_DB: f64 = 40.0 * LOG10_E;
+const LOG_SERIES: [f32; 4] = [
+    ATANH_DB as f32,
+    (ATANH_DB / 3.0) as f32,
+    (ATANH_DB / 5.0) as f32,
+    (ATANH_DB / 7.0) as f32,
+];
+
+/// Taylor series of `2^x` after its first term, which is 1.
+const EXP_SERIES: [f32; 6] = [
+    LN_2 as f32,
+    (LN_2 * LN_2 / 2.0) as f32,
+    (LN_2 * LN_2 * LN_2 / 6.0) as f32,
+    (LN_2 * LN_2 * LN_2 * LN_2 / 24.0) as f32,
+    (LN_2 * LN_2 * LN_2 * LN_2 * LN_2 / 120.0) as f32,
+    (LN_2 * LN_2 * LN_2 * LN_2 * LN_2 * LN_2 / 720.0) as f32,
+];
+/// 1.5 * 2^23. Adding it to a small `f32` rounds that to a whole number, which
+/// is then in the low bits of the sum.
+const ROUND: f32 = 12_582_912.0;
+
+/// Settings for a [`Compressor`].
+///
+/// Out-of-range values are brought into range. NaN becomes the default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompressorConfig {
+    /// Level where compression starts, -60 to 0 dBFS. Default -18.
+    pub threshold_db: f32,
+    /// Input change per 1 dB of output change, 1 to 20. Default 4, for 4:1.
+    pub ratio: f32,
+    /// Full width of the knee, 0 (hard) to 24 dB. Default 6.
+    pub knee_db: f32,
+    /// Attack time, 0.1 to 200 ms. Default 10.
+    pub attack_ms: f32,
+    /// Release time, 10 to 2000 ms. Default 100.
+    pub release_ms: f32,
+    /// How long a peak is held before release starts, 0 to 50 ms. Default 10.
+    ///
+    /// The hold keeps the gain steady between the peaks of a low tone: 10 ms
+    /// covers tones from 50 Hz up, and 25 ms covers tones from 20 Hz up. It
+    /// can last up to an eighth longer than set, plus 9 frames.
+    pub hold_ms: f32,
+    /// Gain applied to the whole output, -24 to 24 dB. Default 0.
+    pub output_gain_db: f32,
+    /// Share of compressed sound, 0 to 100 %. Default 100.
+    pub mix_percent: f32,
+}
+
+impl Default for CompressorConfig {
+    fn default() -> Self {
+        Self {
+            threshold_db: -18.0,
+            ratio: 4.0,
+            knee_db: 6.0,
+            attack_ms: 10.0,
+            release_ms: 100.0,
+            hold_ms: 10.0,
+            output_gain_db: 0.0,
+            mix_percent: 100.0,
+        }
+    }
+}
+
+impl CompressorConfig {
+    fn into_range(self) -> Self {
+        let d = Self::default();
+        Self {
+            threshold_db: in_range(self.threshold_db, THRESHOLD_DB, d.threshold_db),
+            ratio: in_range(self.ratio, RATIO, d.ratio),
+            knee_db: in_range(self.knee_db, KNEE_DB, d.knee_db),
+            attack_ms: in_range(self.attack_ms, ATTACK_MS, d.attack_ms),
+            release_ms: in_range(self.release_ms, RELEASE_MS, d.release_ms),
+            hold_ms: in_range(self.hold_ms, HOLD_MS, d.hold_ms),
+            output_gain_db: in_range(self.output_gain_db, OUTPUT_GAIN_DB, d.output_gain_db),
+            mix_percent: in_range(self.mix_percent, MIX_PERCENT, d.mix_percent),
+        }
+    }
+}
+
+/// Why a [`Compressor`] could not be created or could not process a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompressorError {
+    /// The sample rate is not 8,000 to 192,000 Hz.
+    SampleRate,
+    /// The channel count given to [`Compressor::new`] is not 1 to 8.
+    ChannelCount,
+    /// The main buffer has the wrong number of channels, the side-chain does
+    /// not have 1 to 8 channels, or the slices differ in length.
+    BufferShape,
+}
+
+impl fmt::Display for CompressorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SampleRate => "sample rate must be 8000 to 192000 Hz",
+            Self::ChannelCount => "channel count must be 1 to 8",
+            Self::BufferShape => "buffer has the wrong channel count or uneven lengths",
+        })
+    }
+}
+
+impl std::error::Error for CompressorError {}
+
+/// A compressor that applies one shared gain to 1 to 8 channels.
+///
+/// Processing, setters and [`reset`](Self::reset) do not allocate. Changes to
+/// threshold, ratio, knee, output gain and mix ramp over 20 ms. Changes to
+/// attack, release and hold apply at once without moving the current gain.
+/// Before the first frame after `new` or `reset`, every change applies at once.
+#[derive(Clone, Debug)]
+pub struct Compressor {
+    config: CompressorConfig,
+    sample_rate: u32,
+    channels: usize,
+
+    threshold: Ramp,
+    /// Reduction per dB of overshoot: `1 - 1 / ratio`.
+    slope: Ramp,
+    knee: Ramp,
+    output_db: Ramp,
+    mix: Ramp,
+    /// Frames until every ramp has landed.
+    ramp_left: u32,
+    /// Whether any frame was processed since `new` or `reset`.
+    started: bool,
+
+    /// The ramped settings at the current frame, ready for use.
+    curve: Curve,
+    hold: PeakHold,
+    smoother: Smoother,
+    /// Smoothed overshoot in dB.
+    smoothed: f64,
+}
+
+impl Compressor {
+    /// Creates a compressor for 8,000 to 192,000 Hz and 1 to 8 channels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressorError::SampleRate`] or
+    /// [`CompressorError::ChannelCount`] if that value is not supported.
+    pub fn new(
+        sample_rate: u32,
+        channels: usize,
+        config: CompressorConfig,
+    ) -> Result<Self, CompressorError> {
+        if !(8_000..=192_000).contains(&sample_rate) {
+            return Err(CompressorError::SampleRate);
+        }
+        if !(1..=MAX_CHANNELS).contains(&channels) {
+            return Err(CompressorError::ChannelCount);
+        }
+        let mut compressor = Self {
+            config: config.into_range(),
+            sample_rate,
+            channels,
+            threshold: Ramp::default(),
+            slope: Ramp::default(),
+            knee: Ramp::default(),
+            output_db: Ramp::default(),
+            mix: Ramp::default(),
+            ramp_left: 0,
+            started: false,
+            curve: Curve::default(),
+            hold: PeakHold::default(),
+            smoother: Smoother::default(),
+            smoothed: 0.0,
+        };
+        compressor.update_times();
+        compressor.reset();
+        Ok(compressor)
+    }
+
+    /// Compresses the channels in place. Zero frames is valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressorError::BufferShape`] if the channel count differs
+    /// from the one given to [`new`](Self::new) or the slices differ in
+    /// length. Audio and state are then unchanged.
+    pub fn process(&mut self, channels: &mut [&mut [f32]]) -> Result<(), CompressorError> {
+        self.run(channels, None)
+    }
+
+    /// Compresses the channels in place, with the gain controlled only by
+    /// `sidechain`.
+    ///
+    /// The side-chain has 1 to 8 channels and need not match the main signal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompressorError::BufferShape`] if either channel count is
+    /// wrong or any slices differ in length. Audio and state are then
+    /// unchanged.
+    pub fn process_with_sidechain(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        sidechain: &[&[f32]],
+    ) -> Result<(), CompressorError> {
+        self.run(channels, Some(sidechain))
+    }
+
+    /// Clears the audio state and finishes any ramps. Settings are kept.
+    pub fn reset(&mut self) {
+        self.hold.clear();
+        self.smoothed = 0.0;
+        self.started = false;
+        self.update_targets();
+    }
+
+    /// Sets the threshold, -60 to 0 dBFS. NaN is ignored.
+    pub fn set_threshold_db(&mut self, db: f32) {
+        self.config.threshold_db = in_range(db, THRESHOLD_DB, self.config.threshold_db);
+        self.update_targets();
+    }
+
+    /// Sets the ratio, 1 to 20. For example, 4 means 4:1. NaN is ignored.
+    pub fn set_ratio(&mut self, ratio: f32) {
+        self.config.ratio = in_range(ratio, RATIO, self.config.ratio);
+        self.update_targets();
+    }
+
+    /// Sets the full knee width, 0 to 24 dB. NaN is ignored.
+    pub fn set_knee_db(&mut self, db: f32) {
+        self.config.knee_db = in_range(db, KNEE_DB, self.config.knee_db);
+        self.update_targets();
+    }
+
+    /// Sets the attack time, 0.1 to 200 ms. NaN is ignored.
+    pub fn set_attack_ms(&mut self, ms: f32) {
+        self.config.attack_ms = in_range(ms, ATTACK_MS, self.config.attack_ms);
+        self.update_times();
+    }
+
+    /// Sets the release time, 10 to 2000 ms. NaN is ignored.
+    pub fn set_release_ms(&mut self, ms: f32) {
+        self.config.release_ms = in_range(ms, RELEASE_MS, self.config.release_ms);
+        self.update_times();
+    }
+
+    /// Sets the hold time, 0 to 50 ms. NaN is ignored.
+    pub fn set_hold_ms(&mut self, ms: f32) {
+        self.config.hold_ms = in_range(ms, HOLD_MS, self.config.hold_ms);
+        self.update_times();
+    }
+
+    /// Sets the gain of the whole output, -24 to 24 dB. NaN is ignored.
+    pub fn set_output_gain_db(&mut self, db: f32) {
+        self.config.output_gain_db = in_range(db, OUTPUT_GAIN_DB, self.config.output_gain_db);
+        self.update_targets();
+    }
+
+    /// Sets the share of compressed sound, 0 to 100 %. NaN is ignored.
+    pub fn set_mix_percent(&mut self, percent: f32) {
+        self.config.mix_percent = in_range(percent, MIX_PERCENT, self.config.mix_percent);
+        self.update_targets();
+    }
+
+    /// The threshold setting in dBFS.
+    pub fn threshold_db(&self) -> f32 {
+        self.config.threshold_db
+    }
+
+    /// The ratio setting.
+    pub fn ratio(&self) -> f32 {
+        self.config.ratio
+    }
+
+    /// The knee width setting in dB.
+    pub fn knee_db(&self) -> f32 {
+        self.config.knee_db
+    }
+
+    /// The attack setting in milliseconds.
+    pub fn attack_ms(&self) -> f32 {
+        self.config.attack_ms
+    }
+
+    /// The release setting in milliseconds.
+    pub fn release_ms(&self) -> f32 {
+        self.config.release_ms
+    }
+
+    /// The hold setting in milliseconds.
+    pub fn hold_ms(&self) -> f32 {
+        self.config.hold_ms
+    }
+
+    /// The output gain setting in dB.
+    pub fn output_gain_db(&self) -> f32 {
+        self.config.output_gain_db
+    }
+
+    /// The mix setting in percent.
+    pub fn mix_percent(&self) -> f32 {
+        self.config.mix_percent
+    }
+
+    /// Gain reduction at the last processed frame, in dB, before mix and
+    /// output gain. It is 0 or positive.
+    pub fn gain_reduction_db(&self) -> f32 {
+        (self.slope.current * self.smoothed) as f32
+    }
+
+    /// The added delay in frames, which is always 0.
+    pub fn latency_frames(&self) -> usize {
+        0
+    }
+
+    /// The number of channels chosen at creation.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The sample rate chosen at creation, in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn run(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        sidechain: Option<&[&[f32]]>,
+    ) -> Result<(), CompressorError> {
+        let frames = channels.first().map_or(0, |c| c.len());
+        let bad_main =
+            channels.len() != self.channels || channels.iter().any(|c| c.len() != frames);
+        let bad_sidechain = sidechain.is_some_and(|key| {
+            !(1..=MAX_CHANNELS).contains(&key.len()) || key.iter().any(|c| c.len() != frames)
+        });
+        if bad_main || bad_sidechain {
+            return Err(CompressorError::BufferShape);
+        }
+
+        // Every slice has `frames` samples, so the ranges below always fit.
+        let mut start = 0;
+        while start < frames {
+            let end = frames.min(start + CHUNK);
+            // Holds the peak of each frame, then its gain.
+            let mut work = [0.0f32; CHUNK];
+            match sidechain {
+                Some(key) => {
+                    for channel in key {
+                        raise_peaks(&mut work, &channel[start..end]);
+                    }
+                }
+                None => {
+                    for channel in channels.iter() {
+                        raise_peaks(&mut work, &channel[start..end]);
+                    }
+                }
+            }
+            self.peaks_to_gains(&mut work[..end - start]);
+            for channel in channels.iter_mut() {
+                apply_gains(&mut channel[start..end], &work);
+            }
+            self.started = true;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Replaces the peak of each frame with its gain.
+    ///
+    /// Both branches do the same arithmetic on each frame, so the output does
+    /// not depend on where a chunk starts.
+    fn peaks_to_gains(&mut self, work: &mut [f32]) {
+        self.hold.run(work);
+        if self.ramp_left > 0 {
+            for value in work.iter_mut() {
+                self.advance_ramps();
+                let over = self.curve.overshoot_db(*value);
+                self.smoothed = self.smoother.next(self.smoothed, over);
+                *value = self.curve.gain(self.smoothed as f32);
+            }
+        } else {
+            // Only the middle loop has to run one frame at a time. The
+            // compiler can vectorise the other two.
+            let curve = self.curve;
+            for value in work.iter_mut() {
+                *value = curve.overshoot_db(*value);
+            }
+            let smoother = self.smoother;
+            let mut smoothed = self.smoothed;
+            for value in work.iter_mut() {
+                smoothed = smoother.next(smoothed, *value);
+                *value = smoothed as f32;
+            }
+            self.smoothed = smoothed;
+            for value in work.iter_mut() {
+                *value = curve.gain(*value);
+            }
+        }
+    }
+
+    /// Moves the ramps on by one frame. Finished ramps stay where they are.
+    fn advance_ramps(&mut self) {
+        self.ramp_left = self.ramp_left.saturating_sub(1);
+        self.threshold.advance();
+        self.slope.advance();
+        self.knee.advance();
+        self.output_db.advance();
+        self.mix.advance();
+        self.update_curve();
+    }
+
+    fn update_curve(&mut self) {
+        let knee = self.knee.current as f32;
+        let mix = self.mix.current as f32;
+        self.curve = Curve {
+            threshold: self.threshold.current as f32,
+            knee,
+            half_knee: knee * 0.5,
+            knee_scale: if knee > 0.0 { 0.5 / knee } else { 0.0 },
+            octaves_per_db: (-self.slope.current * LOG2_PER_DB) as f32,
+            dry: 1.0 - mix,
+            mix,
+            output: exp2((self.output_db.current * LOG2_PER_DB) as f32),
+        };
+    }
+
+    /// Sends the ramped settings towards `config`, or straight there if no
+    /// audio has been processed yet.
+    fn update_targets(&mut self) {
+        let frames = if self.started {
+            self.sample_rate / 50
+        } else {
+            0
+        };
+        let c = self.config;
+        self.threshold.retarget(f64::from(c.threshold_db), frames);
+        self.slope.retarget(1.0 - 1.0 / f64::from(c.ratio), frames);
+        self.knee.retarget(f64::from(c.knee_db), frames);
+        self.output_db.retarget(f64::from(c.output_gain_db), frames);
+        self.mix.retarget(f64::from(c.mix_percent) / 100.0, frames);
+        self.ramp_left = self
+            .threshold
+            .left
+            .max(self.slope.left)
+            .max(self.knee.left)
+            .max(self.output_db.left)
+            .max(self.mix.left);
+        self.update_curve();
+    }
+
+    fn update_times(&mut self) {
+        let frames_per_ms = f64::from(self.sample_rate) / 1000.0;
+        self.smoother = Smoother {
+            attack: OnePole::new(f64::from(self.config.attack_ms) * frames_per_ms),
+            release: OnePole::new(f64::from(self.config.release_ms) * frames_per_ms),
+        };
+        self.hold
+            .set_frames(f64::from(self.config.hold_ms) * frames_per_ms);
+    }
+}
+
+/// The gain curve, mix and output gain, without branches.
+#[derive(Clone, Copy, Debug, Default)]
+struct Curve {
+    threshold: f32,
+    knee: f32,
+    half_knee: f32,
+    /// `1 / (2 * knee)`, or 0 for a hard knee.
+    knee_scale: f32,
+    /// Gain change in octaves per dB of overshoot. 0 or negative.
+    octaves_per_db: f32,
+    /// `1 - mix`.
+    dry: f32,
+    mix: f32,
+    output: f32,
+}
+
+impl Curve {
+    /// How far `peak` is above the threshold in dB, after the knee.
+    #[inline(always)]
+    fn overshoot_db(&self, peak: f32) -> f32 {
+        let above = level_db(peak) - self.threshold;
+        let into_knee = smaller(larger(above + self.half_knee, 0.0), self.knee);
+        let past_knee = larger(above - self.half_knee, 0.0);
+        into_knee * into_knee * self.knee_scale + past_knee
+    }
+
+    /// The whole gain for a smoothed overshoot in dB.
+    ///
+    /// `dry + mix` always rounds to exactly 1, so an overshoot of 0 gives
+    /// exactly `output` at any mix.
+    #[inline(always)]
+    fn gain(&self, over: f32) -> f32 {
+        let compressed = exp2(over * self.octaves_per_db);
+        self.output * (self.dry + self.mix * compressed)
+    }
+}
+
+/// Coefficients of a one-pole filter.
+#[derive(Clone, Copy, Debug, Default)]
+struct OnePole {
+    keep: f64,
+    take: f64,
+}
+
+impl OnePole {
+    /// Covers 63.2 % of a step in `frames` frames.
+    fn new(frames: f64) -> Self {
+        let keep = math::exp10(-LOG10_E / frames);
+        Self {
+            keep,
+            take: 1.0 - keep,
+        }
+    }
+}
+
+/// Attack and release smoothing.
+#[derive(Clone, Copy, Debug, Default)]
+struct Smoother {
+    attack: OnePole,
+    release: OnePole,
+}
+
+impl Smoother {
+    /// Works out both results and then picks one, so that the next frame
+    /// waits for only one multiply, one add and the choice.
+    #[inline(always)]
+    fn next(&self, smoothed: f64, over: f32) -> f64 {
+        let over = f64::from(over);
+        let rising = smoothed * self.attack.keep + over * self.attack.take;
+        let falling = smoothed * self.release.keep + over * self.release.take;
+        let next = if over > smoothed { rising } else { falling };
+        if over == 0.0 && smoothed < SNAP_DB {
+            0.0
+        } else {
+            next
+        }
+    }
+}
+
+/// A value that moves in a straight line and lands exactly on its target.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ramp {
+    current: f64,
+    target: f64,
+    step: f64,
+    left: u32,
+}
+
+impl Ramp {
+    fn retarget(&mut self, target: f64, frames: u32) {
+        if frames == 0 {
+            *self = Self {
+                current: target,
+                target,
+                step: 0.0,
+                left: 0,
+            };
+        } else if target != self.target {
+            self.target = target;
+            self.step = (target - self.current) / f64::from(frames);
+            self.left = frames;
+        }
+    }
+
+    fn advance(&mut self) {
+        if self.left > 0 {
+            self.left -= 1;
+            self.current = if self.left == 0 {
+                self.target
+            } else {
+                self.current + self.step
+            };
+        }
+    }
+}
+
+/// The largest recent peak, from eight full buckets and one being filled.
+#[derive(Clone, Debug, Default)]
+struct PeakHold {
+    buckets: [f32; BUCKETS],
+    oldest: usize,
+    full_max: f32,
+    filling: f32,
+    filled: u32,
+    /// Frames per bucket. 0 turns the hold off.
+    bucket_len: u32,
+}
+
+impl PeakHold {
+    fn set_frames(&mut self, frames: f64) {
+        let exact = frames / BUCKETS as f64;
+        let whole = exact as u32;
+        // Round up, so that the hold is never shorter than requested.
+        self.bucket_len = whole + u32::from(f64::from(whole) < exact);
+        if self.bucket_len == 0 {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self {
+            bucket_len: self.bucket_len,
+            ..Self::default()
+        };
+    }
+
+    /// Replaces each peak with the held peak, one bucket at a time.
+    fn run(&mut self, peaks: &mut [f32]) {
+        if self.bucket_len == 0 {
+            return;
+        }
+        let mut rest = peaks;
+        while !rest.is_empty() {
+            // A shorter hold setting can leave the bucket already overfull.
+            let room = self.bucket_len.saturating_sub(self.filled).max(1) as usize;
+            let count = room.min(rest.len());
+            let (now, later) = rest.split_at_mut(count);
+
+            let full_max = self.full_max;
+            let mut filling = self.filling;
+            for peak in now.iter_mut() {
+                filling = larger(filling, *peak);
+                *peak = larger(filling, full_max);
+            }
+            self.filling = filling;
+            self.filled += count as u32;
+
+            if self.filled >= self.bucket_len {
+                self.buckets[self.oldest % BUCKETS] = self.filling;
+                self.oldest = (self.oldest + 1) % BUCKETS;
+                self.full_max = self.buckets.iter().copied().fold(0.0, larger);
+                self.filling = 0.0;
+                self.filled = 0;
+            }
+            rest = later;
+        }
+    }
+}
+
+fn in_range(value: f32, (low, high): (f32, f32), if_nan: f32) -> f32 {
+    if value.is_nan() {
+        if_nan
+    } else {
+        value.clamp(low, high)
+    }
+}
+
+#[inline(always)]
+fn larger(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+#[inline(always)]
+fn smaller(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// The level of `peak` in dBFS, limited to -100 to +40.
+#[inline(always)]
+fn level_db(peak: f32) -> f32 {
+    let bits = smaller(larger(peak, MIN_PEAK), MAX_PEAK).to_bits();
+    // Split into 2^octave * m, with m from sqrt(0.5) to sqrt(2).
+    let octave = (bits.wrapping_sub(SQRT_HALF_BITS) as i32) >> 23;
+    let m = f32::from_bits(bits.wrapping_sub((octave << 23) as u32));
+    // ln(m) = 2 * atanh(z)
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let [a, b, c, d] = LOG_SERIES;
+    octave as f32 * DB_PER_OCTAVE + z * (a + z2 * (b + z2 * (c + z2 * d)))
+}
+
+/// `2^x` for `x` from -126 to 127. Exactly 1 at 0.
+#[inline(always)]
+fn exp2(x: f32) -> f32 {
+    let shifted = x + ROUND;
+    let part = x - (shifted - ROUND);
+    // The shift drops everything except the whole number plus 127, which
+    // becomes the exponent of the scale.
+    let scale = f32::from_bits(shifted.to_bits().wrapping_add(127) << 23);
+    let [a, b, c, d, e, f] = EXP_SERIES;
+    let series = 1.0 + part * (a + part * (b + part * (c + part * (d + part * (e + part * f)))));
+    series * scale
+}
+
+/// Raises each peak to the sample's magnitude. Non-finite and tiny samples
+/// count as 0. Integer tests avoid slow subnormal arithmetic.
+fn raise_peaks(peaks: &mut [f32; CHUNK], samples: &[f32]) {
+    for (peak, sample) in peaks.iter_mut().zip(samples) {
+        let bits = sample.to_bits() & MAGNITUDE_BITS;
+        let usable = (TINY_BITS..INFINITY_BITS).contains(&bits);
+        let magnitude = f32::from_bits(if usable { bits } else { 0 });
+        *peak = larger(magnitude, *peak);
+    }
+}
+
+/// Multiplies samples by gains. A gain of exactly 1 keeps the bits of every
+/// finite sample. Non-finite samples become 0.
+fn apply_gains(samples: &mut [f32], gains: &[f32; CHUNK]) {
+    for (sample, &gain) in samples.iter_mut().zip(gains) {
+        let bits = sample.to_bits();
+        let magnitude = bits & MAGNITUDE_BITS;
+        let finite = if magnitude < INFINITY_BITS { bits } else { 0 };
+        let audible = if magnitude < TINY_BITS { 0 } else { finite };
+        let scaled = (f32::from_bits(audible) * gain).clamp(-f32::MAX, f32::MAX);
+        *sample = if gain == 1.0 {
+            f32::from_bits(finite)
+        } else {
+            scaled
+        };
+    }
+}

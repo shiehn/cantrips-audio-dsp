@@ -2,12 +2,12 @@
 
 # Cantrips
 
-**Small audio processors that work on plain buffers, starting with a limiter.**
+**Small audio processors that work on plain buffers: a limiter and a compressor.**
 
 Cantrips is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. The peak limiter works. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. The limiter and the compressor work. Everything else is planned.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/cantrips-audio-dsp](https://signalsandsorcery.com/components/cantrips-audio-dsp/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -47,9 +47,34 @@ From a clone, `cargo run -p cantrips --example limit_buffer` limits a tone that 
 `LimiterConfig::SAFETY` has a -3 dBFS ceiling, a 15 ms hold and a 50 ms release. A limiter that reacts at once can distort
 on sudden peaks. The ceiling is for samples, so a converter can still produce slightly higher peaks between them.
 
+## Compress a buffer
+
+```rust
+use cantrips::compressor::{Compressor, CompressorConfig};
+
+let mut left = vec![0.8_f32; 4800];
+let mut right = vec![0.8_f32; 4800];
+
+let config = CompressorConfig { threshold_db: -20.0, ratio: 4.0, ..Default::default() };
+let mut compressor = Compressor::new(48_000, 2, config)?;
+compressor.process(&mut [&mut left[..], &mut right[..]])?;
+
+assert!(compressor.gain_reduction_db() > 10.0);
+# Ok::<(), cantrips::compressor::CompressorError>(())
+```
+
+- **Settings:** threshold, ratio, knee, attack, release, hold, output gain and mix. Changing one while playing makes no click.
+- **Side-chain:** another signal can control the gain.
+- **Accurate:** on a steady tone, the level above the knee is within 0.1 dB of what the threshold and ratio say. Level means the
+  highest sample. The default 10 ms hold covers tones from 50 Hz up.
+- **Transparent:** at 1:1 with no output gain, finite samples pass bit for bit.
+- **No added delay,** 1 to 8 channels with one shared gain, any block size, and safe on the audio thread like the limiter.
+
+It has no ceiling, so peaks can get through while it reacts. Put the limiter after it if that matters.
+
 ## Measured
 
-**Distortion** on steady tones 6 dB over the ceiling, at 48 kHz with a 50 ms release and no look-ahead. Reproduce it with
+**Limiter distortion** on steady tones 6 dB over the ceiling, at 48 kHz with a 50 ms release and no look-ahead. Reproduce it with
 `cargo run --release -p cantrips --example distortion`.
 
 | Tone | No hold | 10 ms hold | 15 ms hold |
@@ -58,7 +83,7 @@ on sudden peaks. The ceiling is for samples, so a converter can still produce sl
 | 60 Hz | 4.7 % | 0.0 % | 0.0 % |
 | 100 Hz | 3.0 % | 0.0 % | 0.0 % |
 
-**Speed** for stereo while limiting, in blocks of 128 frames, with no look-ahead:
+**Limiter speed** for stereo while limiting, in blocks of 128 frames, with no look-ahead:
 
 | Where | Cost |
 |---|---|
@@ -69,21 +94,27 @@ on sudden peaks. The ceiling is for samples, so a converter can still produce sl
 The first two rows come from
 `cargo test --release -p cantrips --test limiter_speed -- --ignored --nocapture --test-threads=1`.
 
+**Compressor speed** on the same Intel machine: 7.9 ns per stereo frame on noise while compressing, from
+`cargo test --release -p cantrips --test compressor speed -- --ignored --nocapture`.
+
 ## Platforms
 
 | Platform | State |
 |---|---|
-| macOS (Apple silicon), Linux (x86-64) | Tests pass |
-| Web (wasm32) | Runs in Node. Output matches macOS and Linux bit for bit with `portable-math` |
-| Windows, Android, iOS | Builds. Not run yet |
+| macOS (Apple silicon), Linux and Windows (x86-64) | Tests pass |
+| Web (wasm32) | Tests pass in headless Chrome |
+| Android, iOS | Builds. Not run yet |
+
+With [Node](https://nodejs.org) and Chrome, `node tools/web-test.mjs --lib --tests --features portable-math` runs the web
+tests.
 
 By default, macOS, Linux and Windows use the system's maths library. The `portable-math` feature uses the `libm` crate
 instead, so every platform can give the same bits. Other platforms always use it.
 
 ## Planned
 
-A compressor, then gain and pan, a sampler voice and meters. No dates yet. Like the limiter, each one will work on buffers
-you own, with no device, graph or thread.
+Gain and pan, a sampler voice and meters. No dates yet. Like the others, each one will work on buffers you own, with no
+device, graph or thread.
 
 Cantrips won't do synths, time-stretching or routing.
 
@@ -101,7 +132,7 @@ replaced by another crate or by your own code.
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/shiehn/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation | Available (0.4, macOS) |
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, starting with a limiter | Early: the limiter works |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, starting with a limiter and a compressor | Early: the limiter and compressor work |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Planned |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
