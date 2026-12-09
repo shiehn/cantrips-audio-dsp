@@ -138,6 +138,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 - **`TruePeakMeter`:** the peak between samples, from ITU-R BS.1770.
 - **`LoudnessMeter`:** momentary, short-term and integrated loudness, and loudness range, from ITU-R BS.1770 and EBU Tech 3341
   and 3342. It uses the same small amount of memory for any length.
+- **`Ballistics`:** a display meter's motion over each block's peak and mean square: a peak that falls at a set rate, a
+  peak hold, a smoothed RMS and a clip count.
+- **`peak`, `peak_and_mean_square` and `WholeLevel`:** the raw linear numbers of a block or a whole signal, with no sample replaced.
 
 The tests include most of the EBU's synthetic test signals. EBU's own recordings have not been run, so this makes no claim of
 "EBU Mode" compliance. On eight generated sounds at 44.1 and 48 kHz, loudness, range and true peak were within 0.1 of ffmpeg's

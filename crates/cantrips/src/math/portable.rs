@@ -1,6 +1,6 @@
 //! The pinned `libm` crate: the same bits on every platform.
 
-pub use libm::{cosf, exp2f, expf, logf as lnf, powf, sinf};
+pub use libm::{cosf, exp, exp2f, expf, logf as lnf, pow, powf, sinf};
 
 // Through the general power: `libm`'s own power of ten is up to 4 representable values off the desktop systems'.
 pub fn exp10f(x: f32) -> f32 {

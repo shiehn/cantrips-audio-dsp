@@ -7,8 +7,23 @@
 //!
 //! NaN and infinite samples count as 0, and so do samples below 1e-25
 //! (-500 dBFS). A level of nothing reads as negative infinity.
+//!
+//! Two lower-level pieces are for callers that keep their own meter state, as a
+//! display or a renderer does:
+//!
+//! - [`peak`], [`peak_and_mean_square`] and [`WholeLevel`]: the raw linear
+//!   numbers of a block or of a whole signal, with no sample replaced.
+//! - [`Ballistics`]: a display meter's motion over those numbers: a peak that
+//!   falls at a set rate, a peak hold, an exponentially smoothed RMS and a
+//!   clip count.
 
 use crate::math::{cosf, exp10, lnf, powf, sinf};
+
+mod ballistics;
+mod block;
+
+pub use ballistics::{Ballistics, BallisticsConfig, Coefficients, Reading};
+pub use block::{WholeLevel, peak, peak_and_mean_square};
 use std::f64::consts::{LOG10_2, LOG10_E, PI};
 use std::fmt;
 

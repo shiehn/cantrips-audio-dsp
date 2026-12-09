@@ -1,6 +1,9 @@
 //! Processing, settings and readings must not allocate.
 
-use cantrips::meter::{LevelConfig, LevelMeter, LoudnessMeter, TruePeakMeter};
+use cantrips::meter::{
+    Ballistics, BallisticsConfig, Coefficients, LevelConfig, LevelMeter, LoudnessMeter,
+    TruePeakMeter, WholeLevel, peak, peak_and_mean_square,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -62,6 +65,15 @@ fn audio_thread_calls_do_not_allocate() {
     level.reset();
     true_peak.reset();
     loudness.reset();
+    let coefficients = Coefficients::new(&BallisticsConfig::DEFAULT, 48_000.0, 512);
+    let mut ballistics = Ballistics::<2>::new();
+    let (p, ms) = peak_and_mean_square(&sound);
+    let reading = ballistics.process([p, peak(&sound)], [ms, ms], &coefficients);
+    ballistics.reset();
+    let mut whole = WholeLevel::new();
+    whole.add(&sound);
+    whole.push(0.5);
+    std::hint::black_box((reading, whole.rms(), whole.peak()));
 
     let after = CALLS.with(Cell::get);
     // The last call has one channel too few, which is an error.

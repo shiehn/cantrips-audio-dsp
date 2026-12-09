@@ -42,4 +42,8 @@ functions! {
     exp10f(x; f32);
     /// 10 to the power `x`, in double precision.
     exp10(x; f64);
+    /// e to the power `x`, in double precision.
+    exp(x; f64);
+    /// `x` to the power `y`, in double precision.
+    pow(x, y; f64);
 }

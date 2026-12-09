@@ -24,6 +24,14 @@ pub fn exp2f(x: f32) -> f32 {
     x.exp2()
 }
 
+pub fn exp(x: f64) -> f64 {
+    x.exp()
+}
+
+pub fn pow(x: f64, y: f64) -> f64 {
+    x.powf(y)
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod ten {
