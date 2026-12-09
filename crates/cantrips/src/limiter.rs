@@ -11,6 +11,7 @@
 //!   Interpolation", IEEE Trans. ASSP 29(2), 1981.
 
 use crate::math;
+use std::fmt;
 
 /// Frames handled per pass. Does not affect the output.
 const CHUNK: usize = 64;
@@ -73,6 +74,17 @@ pub enum LimiterError {
     /// Every supplied buffer has been silenced.
     BufferShape,
 }
+
+impl fmt::Display for LimiterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ChannelCount => "channel count must be 1 to 8",
+            Self::BufferShape => "buffer has the wrong channel count or uneven lengths",
+        })
+    }
+}
+
+impl std::error::Error for LimiterError {}
 
 /// Keeps every output sample at or below a ceiling.
 ///

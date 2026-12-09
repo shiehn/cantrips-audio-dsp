@@ -11,24 +11,34 @@ applications and DAWs.
 
 **Documentation:** [signalsandsorcery.com/components/cantrips-audio-dsp](https://signalsandsorcery.com/components/cantrips-audio-dsp/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
-## Limit a buffer
+## Start
 
-```toml
-[dependencies]
-cantrips = { git = "https://github.com/shiehn/cantrips-audio-dsp" }
+You need [Rust](https://rustup.rs) 1.99.1 or later. On a new Linux machine, also install a C linker (`sudo apt install
+build-essential` on Ubuntu). Then, in your project's folder (`cargo new my-app` makes one):
+
+```sh
+cargo add cantrips --git https://github.com/shiehn/cantrips-audio-dsp
 ```
+
+Each example below is a whole `src/main.rs`.
+
+## Limit a buffer
 
 ```rust
 use cantrips::limiter::{Limiter, LimiterConfig};
+use std::error::Error;
 
-let mut left = vec![2.0_f32; 480];
-let mut right = vec![-0.5_f32; 480];
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut left = vec![2.0_f32; 480];
+    let mut right = vec![-0.5_f32; 480];
 
-let mut limiter = Limiter::new(48_000, 2, LimiterConfig::SAFETY)?;
-limiter.process(&mut [&mut left[..], &mut right[..]])?;
+    let mut limiter = Limiter::new(48_000, 2, LimiterConfig::SAFETY)?;
+    limiter.process(&mut [&mut left[..], &mut right[..]])?;
 
-assert!(left.iter().all(|x| x.abs() <= limiter.ceiling()));
-# Ok::<(), cantrips::limiter::LimiterError>(())
+    let peak = left.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    println!("peak {peak:.3}, ceiling {:.3}", limiter.ceiling());
+    Ok(())
+}
 ```
 
 From a clone, `cargo run -p cantrips --example limit_buffer` limits a tone that suddenly gets very loud.
@@ -51,16 +61,19 @@ on sudden peaks. The ceiling is for samples, so a converter can still produce sl
 
 ```rust
 use cantrips::compressor::{Compressor, CompressorConfig};
+use std::error::Error;
 
-let mut left = vec![0.8_f32; 4800];
-let mut right = vec![0.8_f32; 4800];
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut left = vec![0.8_f32; 4800];
+    let mut right = vec![0.8_f32; 4800];
 
-let config = CompressorConfig { threshold_db: -20.0, ratio: 4.0, ..Default::default() };
-let mut compressor = Compressor::new(48_000, 2, config)?;
-compressor.process(&mut [&mut left[..], &mut right[..]])?;
+    let config = CompressorConfig { threshold_db: -20.0, ratio: 4.0, ..Default::default() };
+    let mut compressor = Compressor::new(48_000, 2, config)?;
+    compressor.process(&mut [&mut left[..], &mut right[..]])?;
 
-assert!(compressor.gain_reduction_db() > 10.0);
-# Ok::<(), cantrips::compressor::CompressorError>(())
+    println!("turned down by {:.1} dB", compressor.gain_reduction_db());
+    Ok(())
+}
 ```
 
 - **Settings:** threshold, ratio, knee, attack, release, hold, output gain and mix. Changing one while playing makes no click.
@@ -76,17 +89,22 @@ It has no ceiling, so peaks can get through while it reacts. Put the limiter aft
 
 ```rust
 use cantrips::gain::{Gain, GainConfig, Pan, PanConfig};
+use std::error::Error;
 
-let mono = [0.5_f32; 480];
-let (mut left, mut right) = ([0.0_f32; 480], [0.0_f32; 480]);
+fn main() -> Result<(), Box<dyn Error>> {
+    let mono = [0.5_f32; 480];
+    let (mut left, mut right) = ([0.0_f32; 480], [0.0_f32; 480]);
 
-let mut pan = Pan::new(48_000, PanConfig::default())?;
-pan.process(&mono, &mut left, &mut right)?;
+    let mut pan = Pan::new(48_000, PanConfig::default())?;
+    pan.process(&mono, &mut left, &mut right)?;
 
-let mut gain = Gain::new(48_000, 2, GainConfig::default())?;
-gain.set_level_db(-6.0);
-gain.process(&mut [&mut left[..], &mut right[..]])?;
-# Ok::<(), cantrips::gain::GainError>(())
+    let mut gain = Gain::new(48_000, 2, GainConfig::default())?;
+    gain.set_level_db(-6.0);
+    gain.process(&mut [&mut left[..], &mut right[..]])?;
+
+    println!("left {:.3}, right {:.3}", left[0], right[0]);
+    Ok(())
+}
 ```
 
 - **No clicks.** A change glides to its new value in 10 ms, or any time up to a second, and ends exactly on it. At 0 ms it
@@ -100,17 +118,20 @@ gain.process(&mut [&mut left[..], &mut right[..]])?;
 
 ```rust
 use cantrips::meter::{LoudnessMeter, TruePeakMeter};
+use std::error::Error;
 
-let sound = [0.1_f32; 48_000];
-let block = [&sound[..], &sound[..]];
+fn main() -> Result<(), Box<dyn Error>> {
+    let sound = [0.1_f32; 48_000];
+    let block = [&sound[..], &sound[..]];
 
-let mut loudness = LoudnessMeter::new(48_000, 2)?;
-let mut peak = TruePeakMeter::new(48_000, 2)?;
-loudness.process(&block)?;
-peak.process(&block)?;
+    let mut loudness = LoudnessMeter::new(48_000, 2)?;
+    let mut peak = TruePeakMeter::new(48_000, 2)?;
+    loudness.process(&block)?;
+    peak.process(&block)?;
 
-println!("{:.1} LUFS, {:.1} dBTP", loudness.integrated_lufs(), peak.max_peak_db(0));
-# Ok::<(), cantrips::meter::MeterError>(())
+    println!("{:.1} LUFS, {:.1} dBTP", loudness.integrated_lufs(), peak.max_peak_db(0));
+    Ok(())
+}
 ```
 
 - **`LevelMeter`:** sample peak and RMS for each channel.
