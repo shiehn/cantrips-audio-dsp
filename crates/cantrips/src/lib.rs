@@ -12,6 +12,7 @@ pub mod gain;
 pub mod limiter;
 pub mod math;
 pub mod meter;
+pub mod sampler;
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]

@@ -2,12 +2,12 @@
 
 # Cantrips
 
-**Small audio processors that work on plain buffers: gain, pan, meters, a compressor and a limiter.**
+**Small audio processors that work on plain buffers: gain, pan, meters, a compressor, a limiter and a sampler.**
 
 Cantrips is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. Gain, pan, balance, meters, the compressor and the limiter work. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. Gain, pan, balance, meters, the compressor, the limiter and the sampler work.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/cantrips-audio-dsp](https://signalsandsorcery.com/components/cantrips-audio-dsp/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -143,6 +143,63 @@ The tests include most of the EBU's synthetic test signals. EBU's own recordings
 "EBU Mode" compliance. On eight generated sounds at 44.1 and 48 kHz, loudness, range and true peak were within 0.1 of ffmpeg's
 figures.
 
+## Play samples
+
+A pool of sampler voices plays recorded sounds at any pitch, with an envelope, loops, velocity, pan, choke groups and voice
+stealing. It reads planar `f32` slices you own, or anything that implements `cantrips::sampler::Source`, such as a shared
+sample store's handle wrapped in a type of your own.
+
+```rust
+use cantrips::sampler::{Envelope, Note, NoteId, Pool, SamplerConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let rate = 48_000u32;
+    // One second of A4 (440 Hz): the "recording".
+    let tone: Vec<f32> = (0..rate)
+        .map(|i| (i as f32 * 0.057_6).sin() * 0.3)
+        .collect();
+    let mut pool = Pool::new(rate, 8, SamplerConfig::DEFAULT); // rate, voices, settings
+    let envelope = Envelope {
+        attack_ms: 2.0,
+        release_ms: 200.0,
+        ..Envelope::GATE
+    };
+    let note = Note {
+        root_key: 69.0,
+        envelope,
+        ..Note::DEFAULT
+    };
+    for (k, key) in [60.0, 64.0, 67.0].into_iter().enumerate() {
+        let chord = Note { key, ..note };
+        // A refused note hands its borrowed source back. Keep only the error.
+        let _ = pool
+            .note_on(NoteId(k as u64), &tone[..], &chord, 100 * k)
+            .map_err(|r| r.error)?;
+    }
+    let (mut left, mut right) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+    let mut peak = 0.0f32;
+    for block in 0..300 {
+        if block == 150 {
+            pool.all_notes_off(); // all three release, with 200 ms tails
+        }
+        pool.process(&mut [&mut left[..], &mut right[..]])?; // in place
+        peak = left.iter().chain(&right).fold(peak, |p, x| p.max(x.abs()));
+    }
+    println!(
+        "peak {peak:.3}, voices still sounding: {}",
+        pool.active_voices()
+    );
+    Ok(())
+}
+```
+
+- **Two kinds of interpolation:** `Linear`, which is cheap, and `Sinc`, a Kaiser-windowed sinc, the default. With `Sinc`,
+  aliasing and imaging stay below −80 dB for tones below 0.40 of the sound's rate, up to one octave up.
+- **Exact when it can be:** at the sound's own rate and pitch, at full level, a voice copies the samples bit for bit.
+- **No clicks:** notes start, stop, loop, glide and are stolen with short fades.
+- **On the audio thread** nothing allocates, locks or frees. A finished sound is kept until you call `collect_finished`
+  elsewhere.
+
 ## Try it in a browser
 
 [`crates/cantrips/examples/web`](crates/cantrips/examples/web) is a page that runs the compressor and the limiter in an
@@ -175,6 +232,10 @@ The first two rows come from
 
 **Meter speed** on the same Intel machine, per stereo frame: 1.1 ns for level, 11 for true peak and 8 for loudness.
 
+**Sampler speed** on the same Intel machine, per voice and frame in stereo, with the pitch moving: `Sinc` 19 to 20 ns up to the
+sound's own pitch and 49 ns one octave up; `Linear` 5.8 to 7.3 ns; the exact copy 2 ns. So 64 `Sinc` voices take at most 15 %
+of one core at 48 kHz. From `cargo test --release -p cantrips --test sampler_speed -- --ignored --nocapture`.
+
 **Compressor speed** on the same Intel machine: 7.9 ns per stereo frame on noise while compressing, from
 `cargo test --release -p cantrips --test compressor speed -- --ignored --nocapture`.
 
@@ -192,9 +253,7 @@ tests.
 By default, macOS, Linux and Windows use the system's maths library. The `portable-math` feature uses the `libm` crate
 instead, so every platform can give the same bits. Other platforms always use it.
 
-## Planned
-
-A sampler voice. No date yet. Like the others, it will work on buffers you own, with no device, graph or thread.
+## Not planned
 
 Cantrips won't do synths, time-stretching or routing.
 
@@ -212,7 +271,7 @@ replaced by another crate or by your own code.
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/shiehn/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation | Available (0.4, macOS) |
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, such as gain, pan, meters, a compressor and a limiter | Early: those five work |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, such as gain, pan, meters, a compressor, a limiter and a sampler | Early: those six work |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Planned |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
