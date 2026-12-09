@@ -1,6 +1,6 @@
 [package]
 name = "cantrips"
-description = "Small audio processors over plain buffers: a peak limiter with a guaranteed ceiling, and a compressor"
+description = "Small audio processors over plain buffers: gain, pan, a compressor, and a limiter with a guaranteed ceiling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,12 +2,12 @@
 
 # Cantrips
 
-**Small audio processors that work on plain buffers: a limiter and a compressor.**
+**Small audio processors that work on plain buffers: gain, pan, a compressor and a limiter.**
 
 Cantrips is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: early. The limiter and the compressor work. Everything else is planned.** It is not on crates.io, and the interface may change.
+**Status: early. Gain, pan, balance, the compressor and the limiter work. Everything else is planned.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/cantrips-audio-dsp](https://signalsandsorcery.com/components/cantrips-audio-dsp/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -72,6 +72,30 @@ assert!(compressor.gain_reduction_db() > 10.0);
 
 It has no ceiling, so peaks can get through while it reacts. Put the limiter after it if that matters.
 
+## Gain, pan and balance
+
+```rust
+use cantrips::gain::{Gain, GainConfig, Pan, PanConfig};
+
+let mono = [0.5_f32; 480];
+let (mut left, mut right) = ([0.0_f32; 480], [0.0_f32; 480]);
+
+let mut pan = Pan::new(48_000, PanConfig::default())?;
+pan.process(&mono, &mut left, &mut right)?;
+
+let mut gain = Gain::new(48_000, 2, GainConfig::default())?;
+gain.set_level_db(-6.0);
+gain.process(&mut [&mut left[..], &mut right[..]])?;
+# Ok::<(), cantrips::gain::GainError>(())
+```
+
+- **No clicks.** A change glides to its new value in 10 ms, or any time up to a second, and ends exactly on it. At 0 ms it
+  switches at once, which can click.
+- **`Gain`** takes a level in dB. At 0 dB, finite samples pass bit for bit. At -100 dB or below, it is silent.
+- **`Pan`** places a mono sound between two speakers at constant power: -3 dB on each side in the centre.
+- **`Balance`** turns down one side of a stereo sound. With the `Linear` law, it also turns the other side up, to at most twice
+  its level.
+
 ## Try it in a browser
 
 [`crates/cantrips/examples/web`](crates/cantrips/examples/web) is a page that runs the compressor and the limiter in an
@@ -99,6 +123,9 @@ AudioWorklet, with sliders and meters. You build it and open it on your own comp
 The first two rows come from
 `cargo test --release -p cantrips --test limiter_speed -- --ignored --nocapture --test-threads=1`.
 
+**Gain, pan and balance speed** on the same Intel machine: each takes 0.7 to 0.9 ns per stereo frame while still, and 1.7 to
+2.5 while moving.
+
 **Compressor speed** on the same Intel machine: 7.9 ns per stereo frame on noise while compressing, from
 `cargo test --release -p cantrips --test compressor speed -- --ignored --nocapture`.
 
@@ -118,7 +145,7 @@ instead, so every platform can give the same bits. Other platforms always use it
 
 ## Planned
 
-Gain and pan, a sampler voice and meters. No dates yet. Like the others, each one will work on buffers you own, with no
+Meters and a sampler voice. No dates yet. Like the others, each one will work on buffers you own, with no
 device, graph or thread.
 
 Cantrips won't do synths, time-stretching or routing.
@@ -137,7 +164,7 @@ replaced by another crate or by your own code.
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/shiehn/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation | Available (0.4, macOS) |
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, starting with a limiter and a compressor | Early: the limiter and compressor work |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, such as gain, pan, a compressor and a limiter | Early: those four work |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Planned |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
