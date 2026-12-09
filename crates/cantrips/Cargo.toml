@@ -1,0 +1,17 @@
+[package]
+name = "cantrips"
+description = "Small audio processors over plain buffers: a peak limiter with a guaranteed ceiling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# The same maths on every platform, so each one gives the same bits. Platforms other than macOS, Linux and Windows
+# always use it.
+portable-math = []
+
+[dependencies]
+libm = "=0.2.16"

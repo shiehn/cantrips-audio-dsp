@@ -2,84 +2,90 @@
 
 # Cantrips
 
-**Built-in mixer DSP: sampler, fader, pan, meters, compressor.**
+**Small audio processors that work on plain buffers, starting with a limiter.**
 
-Cantrips is the component that provides the small set of processors every mixer needs, and is part of **Signals &
-Sorcery**, an ecosystem of Rust audio components for building high-performance audio applications and DAWs.
+Cantrips is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
+applications and DAWs.
 
-**Status: Planned: no code yet. This repository holds the design.**
+**Status: early. The peak limiter works. Everything else is planned.** It is not on crates.io, and the interface may change.
 
 **Documentation:** [signalsandsorcery.com/components/cantrips-audio-dsp](https://signalsandsorcery.com/components/cantrips-audio-dsp/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
-## What it does
+## Limit a buffer
 
-A DAW doesn't need a huge DSP library to work. It needs a handful of units that are correct, cheap, click-free and
-predictable, and it needs them on every track. Cantrips is that handful:
-
-- **Sampler voice**: plays a region of a sample with start offset, fades, looping and pitch, at sample-accurate
-  positions.
-- **Clip player**: plays an audio clip with fade-in, fade-out and a short ramp on mute and stop, so nothing clicks.
-- **Fader**: gain in decibels with smoothing, so automation and moves never zipper.
-- **Pan**: a constant-power pan law for mono and stereo sources, with the law documented.
-- **VCA and sum**: gain groups and bus summing.
-- **Meter**: peak and RMS with defined ballistics, feeding
-  [Aethergate](https://github.com/shiehn/aethergate-audio-platform)'s shared-memory meters.
-- **Latency**: a delay line used by delay compensation.
-- **Compressor**: a simple, transparent channel compressor with threshold, ratio, attack, release, knee and makeup.
-
-Each unit is a plain Rust type with `prepare`, `process` and parameter methods. Each can also be used as a node in
-[Leyline](https://github.com/shiehn/leyline-audio-graph)'s graph.
-
-## How it will be used
-
-```rust
-// Illustrative sketch: planned, not final.
-use cantrips::{Fader, Pan, PanLaw, Compressor};
-
-let mut fader = Fader::new(48_000.0).smoothing_ms(10.0);
-let mut pan = Pan::new(PanLaw::ConstantPower);
-let mut comp = Compressor::new(48_000.0);
-comp.set_threshold_db(-18.0);
-comp.set_ratio(3.0);
-
-// On the audio thread, per block:
-fader.set_gain_db(-6.0);          // smoothed over the next few milliseconds
-comp.process(&mut left, &mut right);
-fader.process(&mut left, &mut right);
-pan.process(0.25, &mut left, &mut right);
+```toml
+[dependencies]
+cantrips = { git = "https://github.com/shiehn/cantrips-audio-dsp" }
 ```
 
-Used standalone, these are just functions on buffers. Used through Leyline, they are built-in nodes the graph
-compiler places for you.
+```rust
+use cantrips::limiter::{Limiter, LimiterConfig};
 
-## Design principles
+let mut left = vec![2.0_f32; 480];
+let mut right = vec![-0.5_f32; 480];
 
-- **Realtime safety.** `process` never allocates, locks or blocks. Everything is sized in `prepare`.
-- **Deterministic.** Same input, same parameters, same output, bit for bit, live or offline. Floating-point modes come
-  from [Runecraft](https://github.com/shiehn/runecraft-audio-core)'s scopes so denormals never cost a spike.
-- **Written from specifications.** Each unit has a short written spec (its law, its smoothing, its edge cases), and
-  tests check the spec, not a recording of some other implementation.
-- **No global state.** Every unit is a value you own.
-- **Headless.** No user interface. Parameter ranges and units are data a user interface can read.
-- **Platforms.** Pure Rust: macOS, Windows and Linux. A WebAssembly build for Web Audio worklets is a later
-  exploration that fits this crate well.
+let mut limiter = Limiter::new(48_000, 2, LimiterConfig::SAFETY)?;
+limiter.process(&mut [&mut left[..], &mut right[..]])?;
 
-## How it fits
+assert!(left.iter().all(|x| x.abs() <= limiter.ceiling()));
+# Ok::<(), cantrips::limiter::LimiterError>(())
+```
 
-Cantrips is in the "sound and devices" row of Signals & Sorcery. It depends only on
-[Runecraft](https://github.com/shiehn/runecraft-audio-core). The sampler and clip player read plain sample buffers,
-so they work with audio from [Scriptorium](https://github.com/shiehn/scriptorium-audio-media) or from anywhere else
-without depending on it. Above it,
-[Leyline](https://github.com/shiehn/leyline-audio-graph) uses these units as its built-in nodes, and
-[Grimoire](https://github.com/shiehn/grimoire-daw-engine) assembles mixer channels from them.
+From a clone, `cargo run -p cantrips --example limit_buffer` limits a tone that suddenly gets very loud.
 
-What Cantrips deliberately doesn't do:
+## What the limiter does
 
-- **No synths, effects suites or creative DSP.** That is what plugins (through
-  [Summoner](https://github.com/shiehn/summoner-plugin-host)) and crates such as fundsp are for.
-- **No time-stretch or pitch-shift engine.** Those belong to specialist crates, used through
-  [Scriptorium](https://github.com/shiehn/scriptorium-audio-media).
-- **No routing.** Where a signal goes is the graph's decision.
+- **A real ceiling.** No output sample is ever above it, from the first sample, whatever the input. While you move the
+  ceiling, it slides to the new value over 20 ms.
+- **Quiet audio is untouched.** Below the ceiling, finite samples pass bit for bit, unless the limiter is recovering from a
+  peak.
+- **No added delay,** unless you ask for up to 10 ms of look-ahead, which turns the gain down gradually before a peak.
+- **1 to 8 channels** share one gain, so the stereo image stays put.
+- **Safe on the audio thread.** `process` does not allocate, lock or make system calls. NaN and infinity become silence.
+- **Any block size** gives the same output.
+
+`LimiterConfig::SAFETY` has a -3 dBFS ceiling, a 15 ms hold and a 50 ms release. A limiter that reacts at once can distort
+on sudden peaks. The ceiling is for samples, so a converter can still produce slightly higher peaks between them.
+
+## Measured
+
+**Distortion** on steady tones 6 dB over the ceiling, at 48 kHz with a 50 ms release and no look-ahead. Reproduce it with
+`cargo run --release -p cantrips --example distortion`.
+
+| Tone | No hold | 10 ms hold | 15 ms hold |
+|---|---|---|---|
+| 40 Hz | 6.5 % | 0.9 % | 0.0 % |
+| 60 Hz | 4.7 % | 0.0 % | 0.0 % |
+| 100 Hz | 3.0 % | 0.0 % | 0.0 % |
+
+**Speed** for stereo while limiting, in blocks of 128 frames, with no look-ahead:
+
+| Where | Cost |
+|---|---|
+| Apple M4, macOS 26 | 3.1 to 4.8 ns per frame |
+| Intel i7-7700, Linux | 5.0 to 5.3 ns per frame |
+| WebAssembly in Node 22, on the same Intel machine | 0.07 % of one core at 48 kHz |
+
+The first two rows come from
+`cargo test --release -p cantrips --test limiter_speed -- --ignored --nocapture --test-threads=1`.
+
+## Platforms
+
+| Platform | State |
+|---|---|
+| macOS (Apple silicon), Linux (x86-64) | Tests pass |
+| Web (wasm32) | Runs in Node. Output matches macOS and Linux bit for bit with `portable-math` |
+| Windows, Android, iOS | Builds. Not run yet |
+
+By default, macOS, Linux and Windows use the system's maths library. The `portable-math` feature uses the `libm` crate
+instead, so every platform can give the same bits. Other platforms always use it.
+
+## Planned
+
+A compressor, then gain and pan, a sampler voice and meters. No dates yet. Like the limiter, each one will work on buffers
+you own, with no device, graph or thread.
+
+Cantrips won't do synths, time-stretching or routing.
 
 ## The Signals & Sorcery components
 
@@ -95,7 +101,7 @@ replaced by another crate or by your own code.
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/shiehn/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation | Available (0.4, macOS) |
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Built-in mixer DSP: sampler, fader, pan, meters, compressor | Planned |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Small audio processors over plain buffers, starting with a limiter | Early: the limiter works |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Planned |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
