@@ -15,3 +15,9 @@ portable-math = []
 
 [dependencies]
 libm = "=0.2.16"
+
+# The audio code for the web page in examples/web. See its README.
+[[example]]
+name = "web"
+path = "examples/web/web.rs"
+crate-type = ["cdylib"]

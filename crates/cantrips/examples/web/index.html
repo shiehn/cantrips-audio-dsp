@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Cantrips in a web page</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.5rem; margin: 0; }
+  h2 { font-size: 1rem; margin: 1.5rem 0 0; }
+  .row { display: grid; grid-template-columns: 8rem 1fr 5rem; gap: 1rem; align-items: center; margin: .6rem 0; }
+  .row output { text-align: right; font-variant-numeric: tabular-nums; }
+  input[type=range], meter, select { width: 100%; }
+  button { font: inherit; padding: .5rem 1.25rem; }
+  pre { white-space: pre-wrap; }
+</style>
+<h1>Cantrips</h1>
+<p>A compressor and a limiter written in Rust, running in this page. Nothing leaves your computer.</p>
+
+<div class="row"><label for="source">Sound</label>
+  <select id="source">
+    <option value="patch">Synth with sudden bursts</option>
+    <option value="drums">Drums</option>
+    <option value="bass">Deep bass</option>
+    <option value="file">Your own file…</option>
+  </select><span></span></div>
+<input id="file" type="file" accept="audio/*" hidden>
+
+<h2><label><input id="compress" type="checkbox" checked> Compressor</label></h2>
+<div class="row"><label for="threshold">Threshold</label>
+  <input id="threshold" type="range" min="-60" max="0" step="1" value="-18"><output id="thresholdText"></output></div>
+<div class="row"><label for="ratio">Ratio</label>
+  <input id="ratio" type="range" min="1" max="20" step="0.5" value="4"><output id="ratioText"></output></div>
+<div class="row"><span>Turned down by</span><meter id="compression" min="0" max="30"></meter><output id="compressionText">0.0 dB</output></div>
+
+<h2><label><input id="limit" type="checkbox" checked> Limiter</label></h2>
+<div class="row"><label for="ceiling">Ceiling</label>
+  <input id="ceiling" type="range" min="-24" max="0" step="0.5" value="-3"><output id="ceilingText"></output></div>
+<div class="row"><span>Turned down by</span><meter id="limiting" min="0" max="30"></meter><output id="limitingText">0.0 dB</output></div>
+
+<h2>Output</h2>
+<div class="row"><span>Highest level</span><meter id="peak" min="-40" max="20"></meter><output id="peakText">–</output></div>
+<div class="row"><label for="volume">Volume</label>
+  <input id="volume" type="range" min="-40" max="0" step="1" value="-18"><output id="volumeText"></output></div>
+<p><button id="play">Play</button></p>
+<p><small>The level is measured before the volume slider. Anything above 0 dB is cut off, as a sound card would do, and then turned down by the slider.</small></p>
+<pre id="result"></pre>
+
+<script type="module">
+  const $ = (id) => document.getElementById(id);
+  const db = (x) => 20 * Math.log10(Math.max(x, 1e-6));
+  const gain = (x) => 10 ** (x / 20);
+  const wasm = await (await fetch('web.wasm')).arrayBuffer();
+
+  const settings = () => ({
+    compress: $('compress').checked,
+    threshold: +$('threshold').value,
+    ratio: +$('ratio').value,
+    limit: $('limit').checked,
+    ceiling: +$('ceiling').value,
+  });
+
+  async function cantrips(context, settings) {
+    await context.audioWorklet.addModule('worklet.js');
+    return new AudioWorkletNode(context, 'cantrips', {
+      outputChannelCount: [2], processorOptions: { wasm, settings },
+    });
+  }
+
+  function sound(kind, rate, seconds = 4) {
+    const buffer = new AudioBuffer({ length: rate * seconds, sampleRate: rate });
+    const out = buffer.getChannelData(0);
+    for (let i = 0; i < out.length; i++) {
+      const t = i / rate;
+      const saw = (f) => 2 * ((t * f) % 1) - 1;
+      if (kind === 'patch') out[i] = (t % 2 > 1.5 ? 4 : 0.08) * (saw(220) + saw(331));
+      if (kind === 'bass') {
+        const b = t % 1, f = [41, 49, 55, 62][Math.floor(t) % 4];
+        out[i] = 1.5 * Math.min(1, b * 100, (1 - b) * 50) * Math.sin(2 * Math.PI * f * t);
+      }
+      if (kind === 'drums') {
+        const k = t % 0.5, s = (t + 0.5) % 1, noise = Math.random() * 2 - 1;
+        out[i] = 1.5 * Math.exp(-12 * k) * Math.sin(2 * Math.PI * (50 * k + 6 * (1 - Math.exp(-30 * k))))
+          + 1.1 * Math.exp(-18 * s) * noise;
+      }
+    }
+    return buffer;
+  }
+
+  let context, node, clip, volume, source, file;
+
+  function show() {
+    $('ceilingText').value = `${(+$('ceiling').value).toFixed(1)} dB`;
+    $('volumeText').value = `${$('volume').value} dB`;
+    $('thresholdText').value = `${$('threshold').value} dB`;
+    $('ratioText').value = `${$('ratio').value}:1`;
+    node?.port.postMessage(settings());
+    volume?.gain.setTargetAtTime(gain(+$('volume').value), context.currentTime, 0.02);
+  }
+
+  function stop() {
+    source?.stop();
+    source = null;
+    $('play').textContent = 'Play';
+  }
+
+  async function play() {
+    if (!context) {
+      context = new AudioContext();
+      node = await cantrips(context, settings());
+      // Full scale is the most a sound card plays, so cut there before the volume.
+      clip = new WaveShaperNode(context, { curve: [-1, 0, 1] });
+      volume = new GainNode(context, { gain: gain(+$('volume').value) });
+      node.connect(clip).connect(volume).connect(context.destination);
+      node.port.onmessage = ({ data }) => {
+        for (const id of ['compression', 'limiting']) {
+          $(id).value = data[id];
+          $(`${id}Text`).value = `${data[id].toFixed(1)} dB`;
+        }
+        $('peak').value = db(data.peak);
+        $('peakText').value = data.peak > 1e-6 ? `${db(data.peak).toFixed(1)} dB` : '–';
+      };
+    }
+    await context.resume();
+    const kind = $('source').value;
+    const buffer = kind === 'file' ? await context.decodeAudioData(await file.arrayBuffer()) : sound(kind, context.sampleRate);
+    stop();
+    source = new AudioBufferSourceNode(context, { buffer, loop: true });
+    source.connect(node);
+    source.start();
+    $('play').textContent = 'Stop';
+    show();
+  }
+
+  for (const id of ['compress', 'threshold', 'ratio', 'limit', 'ceiling', 'volume']) $(id).oninput = show;
+  $('play').onclick = () => (source ? stop() : $('source').value === 'file' && !file ? $('file').click() : play());
+  $('source').onchange = () => ($('source').value === 'file' ? $('file').click() : source && play());
+  $('file').onchange = () => { file = $('file').files[0]; if (file) play(); };
+  show();
+
+  // index.html?test renders without playing, and reports what it finds.
+  if (location.search === '?test') {
+    const render = async (limited, kind) => {
+      const offline = new OfflineAudioContext(2, 48000 * 40, 48000);
+      const from = new AudioBufferSourceNode(offline, { buffer: sound(kind, 48000), loop: true });
+      let last = from;
+      if (limited) last = from.connect(await cantrips(offline, settings()));
+      last.connect(offline.destination);
+      from.start();
+      const began = performance.now();
+      const out = await offline.startRendering();
+      const peak = out.getChannelData(0).reduce((p, x) => Math.max(p, Math.abs(x)), 0);
+      return { peak, ms: performance.now() - began };
+    };
+    const lines = [];
+    for (const kind of ['patch', 'bass', 'drums']) {
+      const [off, on] = [await render(false, kind), await render(true, kind)];
+      lines.push(`${kind}: peak ${off.peak.toFixed(4)} without, ${on.peak.toFixed(6)} with; 40 s took ${off.ms.toFixed(0)} ms without, ${on.ms.toFixed(0)} ms with`);
+    }
+    $('result').textContent = `${lines.join('\n')}\nDONE`;
+  }
+</script>
+</html>

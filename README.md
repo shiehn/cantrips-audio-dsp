@@ -72,6 +72,11 @@ assert!(compressor.gain_reduction_db() > 10.0);
 
 It has no ceiling, so peaks can get through while it reacts. Put the limiter after it if that matters.
 
+## Try it in a browser
+
+[`crates/cantrips/examples/web`](crates/cantrips/examples/web) is a page that runs the compressor and the limiter in an
+AudioWorklet, with sliders and meters. You build it and open it on your own computer.
+
 ## Measured
 
 **Limiter distortion** on steady tones 6 dB over the ceiling, at 48 kHz with a 50 ms release and no look-ahead. Reproduce it with
