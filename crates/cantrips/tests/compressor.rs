@@ -1324,11 +1324,18 @@ fn linear_excess_attack_and_release_are_independent() {
         hi - lo <= 2usize.max(hi * 3 / 100)
     };
     for (i, &a) in attacks.iter().enumerate() {
-        assert!(flat(&rise[i]), "attack {a} ms: rise frames {:?} move with release", rise[i]);
+        assert!(
+            flat(&rise[i]),
+            "attack {a} ms: rise frames {:?} move with release",
+            rise[i]
+        );
     }
     for (j, &r) in releases.iter().enumerate() {
         let column: Vec<usize> = fall.iter().map(|row| row[j]).collect();
-        assert!(flat(&column), "release {r} ms: fall frames {column:?} move with attack");
+        assert!(
+            flat(&column),
+            "release {r} ms: fall frames {column:?} move with attack"
+        );
     }
     assert!(rise[0][0] < rise[3][0] && fall[0][0] < fall[0][2]);
 }
@@ -1357,7 +1364,8 @@ fn linear_excess_steady_level_is_the_mean_for_every_hold() {
             for block in y.chunks_mut(512) {
                 c.process(&mut [block]).unwrap();
             }
-            let energy = |s: &[f32]| -> f64 { s[settle..].iter().map(|&v| (v as f64).powi(2)).sum() };
+            let energy =
+                |s: &[f32]| -> f64 { s[settle..].iter().map(|&v| (v as f64).powi(2)).sum() };
             let got = 10.0 * (energy(&y) / energy(&x)).log10();
             assert!(
                 (got - want).abs() < 0.05,
