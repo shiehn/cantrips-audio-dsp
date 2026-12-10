@@ -178,7 +178,13 @@ fn step_gains(config: CompressorConfig, rate: u32, from: f32, to: f32, frames: u
         .collect()
 }
 
-fn model_gains(config: &CompressorConfig, rate: u32, from: f32, to: f32, frames: usize) -> Vec<f64> {
+fn model_gains(
+    config: &CompressorConfig,
+    rate: u32,
+    from: f32,
+    to: f32,
+    frames: usize,
+) -> Vec<f64> {
     let mut m = Model::new(rate, config);
     for _ in 0..rate / 2 {
         m.step(f64::from(from));
@@ -347,11 +353,15 @@ fn parameter_changes_keep_the_state() {
     let config = acceptance(10.0, 100.0);
     let mut c = make(48_000, 1, config);
     let mut m = Model::new(48_000, &config);
-    let mut run = |c: &mut Compressor, m: &mut Model, level: f32, frames: usize, what: &str| {
+    let run = |c: &mut Compressor, m: &mut Model, level: f32, frames: usize, what: &str| {
         let y = mono(c, vec![level; frames]);
         for (n, &v) in y.iter().enumerate() {
             let want = m.step(f64::from(level));
-            assert_close(f64::from(v) / f64::from(level), want, &format!("{what}, n = {n}"));
+            assert_close(
+                f64::from(v) / f64::from(level),
+                want,
+                &format!("{what}, n = {n}"),
+            );
         }
     };
     run(&mut c, &mut m, 0.02, 24_000, "settle");
@@ -409,7 +419,11 @@ fn the_standard_detector_is_the_default_and_unchanged() {
         assert_eq!(bits(&mono(&mut c, x.clone())), bits(&plain), "{curve:?}");
 
         // Built gated, played, switched, then reset.
-        let mut c = make(48_000, 1, edit(base, |s| s.detector = DetectorMode::ThresholdGated));
+        let mut c = make(
+            48_000,
+            1,
+            edit(base, |s| s.detector = DetectorMode::ThresholdGated),
+        );
         mono(&mut c, x[..5_000].to_vec());
         c.set_detector(DetectorMode::Standard);
         c.reset();
@@ -494,10 +508,14 @@ fn hold_has_no_effect() {
         let none = bits(&run(0.0));
         assert_eq!(bits(&run(50.0)), none, "{curve:?}");
         // Changed mid-stream too.
-        let mut c = make(48_000, 1, gated(|s| {
-            s.curve = curve;
-            s.hold_ms = 0.0;
-        }));
+        let mut c = make(
+            48_000,
+            1,
+            gated(|s| {
+                s.curve = curve;
+                s.hold_ms = 0.0;
+            }),
+        );
         let mut y = mono(&mut c, x[..9_000].to_vec());
         c.set_hold_ms(50.0);
         y.extend(mono(&mut c, x[9_000..].to_vec()));
