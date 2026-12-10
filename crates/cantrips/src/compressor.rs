@@ -65,6 +65,12 @@ const MOTION_BAND: f64 = 0.125;
 const SETTLED_BAND: f64 = MOTION_BAND / 8.0;
 /// Smaller trends and means count as 0, so they never become subnormal.
 const TINY: f64 = 1e-30;
+/// Release settings below this many ms are short for the rectified average.
+/// Under them, while a rise may be starting, it moves at the slower of the
+/// attack and this time instead of the release.
+const WATCH_MS: f32 = 10.0;
+/// The rectified average's attack is never shorter than this many ms.
+const DETECTOR_ATTACK_FLOOR_MS: f32 = 0.1;
 
 /// Every bit of an `f32` except the sign.
 const MAGNITUDE_BITS: u32 = 0x7fff_ffff;
@@ -126,23 +132,45 @@ pub enum CurveMode {
     /// trend and the mean of that level, each averaged over 10 ms. While the
     /// trend shows a rise of more than an eighth of the detector level, the
     /// detector follows the frame level as a plain average at the attack
-    /// time; at all other times it does so at the release time. The rise
-    /// ends once the trend has settled and the detector has reached the
-    /// mean. Each stretch is a linear average of the magnitude, so for a
-    /// steady signal the detector settles at the mean magnitude whatever
-    /// the attack and release: `2 / pi` of the peak for a sine. Changes
-    /// smaller than an eighth of the level move at the release time.
+    /// time; at other times it does so at the release time, except as
+    /// described below for short releases. The rise ends once the trend has
+    /// settled and the detector has reached the mean. Each stretch is a
+    /// linear average of the magnitude, so for a steady signal the detector
+    /// settles at the mean magnitude whatever the attack and release:
+    /// `2 / pi` of the peak for a sine. With a release of 10 ms or more,
+    /// changes smaller than an eighth of the level move at the release time.
+    ///
+    /// **Short releases.** A release under 10 ms can be as short as the
+    /// period of the signal, and an average at that time would chase the
+    /// waveform before a rise could be recognised. So with a release
+    /// setting under 10 ms, while the trend shows a rise of more than a
+    /// sixty-fourth of the level and the level is less than an eighth above
+    /// the mean, the detector moves at the slower of the attack and 10 ms
+    /// instead of at the release time. A rise is then recognised as it is
+    /// with a 10 ms release and followed at the attack time, whatever the
+    /// release. Rises smaller than an eighth of the level move at the slower
+    /// of the attack and 10 ms. Falls move at the release time from their
+    /// start. For tones below a few hundred hertz, the trend can pass a
+    /// sixty-fourth of the level within each cycle at these release
+    /// settings, and the steady level may then settle slightly off the mean
+    /// magnitude.
+    ///
+    /// **Short attacks.** The detector's attack is never shorter than
+    /// 0.1 ms. Under this curve, attack settings below 0.1 ms act as 0.1 ms.
+    /// At such times an average follows each half-cycle of a tone rather
+    /// than its level, and on a 1 kHz tone it can rise more slowly than at
+    /// 0.1 ms.
     ///
     /// An average follows the waveform more closely the shorter its time.
     /// At attack or release times near or below the period of the signal,
     /// the detector level, and with it the gain, ripples about the mean
-    /// magnitude while that time is in use; the average of the level is
+    /// magnitude while that time is in use. The average of the level is
     /// still the mean magnitude.
     ///
     /// When a fall of more than an eighth is recognised (within about
     /// 1.5 ms for a large fall), the detector stays where it is until the
     /// hold time, rounded up to whole frames, has passed since the fall
-    /// began; the release then starts from there.
+    /// began. The release then starts from there.
     LinearExcess,
 }
 
@@ -164,7 +192,8 @@ pub struct CompressorConfig {
     /// Full width of the knee, 0 (hard) to 24 dB. Default 6. Not used by
     /// [`CurveMode::LinearExcess`].
     pub knee_db: f32,
-    /// Attack time, 0.05 to 200 ms. Default 10.
+    /// Attack time, 0.05 to 200 ms. Default 10. Under
+    /// [`CurveMode::LinearExcess`], settings below 0.1 ms act as 0.1 ms.
     pub attack_ms: f32,
     /// Release time, 0.5 to 2000 ms. Default 100.
     pub release_ms: f32,
@@ -428,7 +457,8 @@ impl Compressor {
         self.update_targets();
     }
 
-    /// Sets the attack time, 0.05 to 200 ms. NaN is ignored.
+    /// Sets the attack time, 0.05 to 200 ms. NaN is ignored. Under
+    /// [`CurveMode::LinearExcess`], settings below 0.1 ms act as 0.1 ms.
     pub fn set_attack_ms(&mut self, ms: f32) {
         self.config.attack_ms = in_range(ms, ATTACK_MS, self.config.attack_ms);
         self.update_times();
@@ -871,16 +901,25 @@ impl Compressor {
 
     fn update_times(&mut self) {
         let frames_per_ms = f64::from(self.sample_rate) / 1000.0;
+        let attack_ms = self.config.attack_ms;
         self.smoother = Smoother {
-            attack: OnePole::new(f64::from(self.config.attack_ms) * frames_per_ms),
+            attack: OnePole::new(f64::from(attack_ms) * frames_per_ms),
             release: OnePole::new(f64::from(self.config.release_ms) * frames_per_ms),
         };
         let hold = f64::from(self.config.hold_ms) * frames_per_ms;
         self.hold.set_frames(hold);
+        // At 0.1 ms and more this is the same arithmetic as the smoother's
+        // attack, so the coefficient is identical.
+        let detector_attack = OnePole::new(
+            f64::from(attack_ms.max(DETECTOR_ATTACK_FLOOR_MS)) * frames_per_ms,
+        );
         self.detector.set_times(
-            self.smoother,
+            detector_attack,
+            self.smoother.release,
+            OnePole::new(f64::from(attack_ms.max(WATCH_MS)) * frames_per_ms),
             OnePole::new(FOLLOW_MS * frames_per_ms),
             whole_frames_up(hold),
+            self.config.release_ms < WATCH_MS,
         );
     }
 }
@@ -976,7 +1015,8 @@ impl LinearCurve {
 /// Which way the rectified average is moving.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Motion {
-    /// No rise or fall beyond the band: release time.
+    /// No rise or fall beyond the band: release time (but see
+    /// `RectifiedAverage::watch`).
     #[default]
     Steady,
     /// A rise beyond the band: attack time.
@@ -993,6 +1033,19 @@ enum Motion {
 /// decided from 10 ms averages with a band wider than their ripple, so it
 /// does not follow the waveform. Hence the level settles at the mean
 /// magnitude whatever the attack and release.
+///
+/// Under a short release (below `WATCH_MS`), a release-time average chases
+/// the waveform, so the trend could not build up to the band and a rise
+/// would be followed at the release time. There, while the trend shows a
+/// possible rise (beyond the settled band) and the level is not already well
+/// above the mean, the level moves at the `watch` coefficient instead: the
+/// slower of the attack and `WATCH_MS`. The trend then builds as it does
+/// under a release of `WATCH_MS`, and the rise is recognised and followed at
+/// the attack time. A steady tone's trend stays inside the settled band (for
+/// tones from a few hundred hertz up), so its level is still a plain
+/// release-time average. Also under a short release, the stored trend is
+/// kept from going below the band after a fall, so that a rise soon after a
+/// fall is recognised as quickly as one from a steady level.
 #[derive(Clone, Copy, Debug, Default)]
 struct RectifiedAverage {
     /// The level the curve reads.
@@ -1009,8 +1062,13 @@ struct RectifiedAverage {
 
     attack: OnePole,
     release: OnePole,
+    /// Used instead of `release` under a short release while a rise may be
+    /// starting.
+    watch: OnePole,
     follow: OnePole,
     hold_frames: u32,
+    /// Whether the release setting is below `WATCH_MS`.
+    short_release: bool,
 }
 
 impl RectifiedAverage {
@@ -1018,8 +1076,10 @@ impl RectifiedAverage {
         *self = Self {
             attack: self.attack,
             release: self.release,
+            watch: self.watch,
             follow: self.follow,
             hold_frames: self.hold_frames,
+            short_release: self.short_release,
             ..Self::default()
         };
     }
@@ -1033,11 +1093,21 @@ impl RectifiedAverage {
         self.hold_left = 0;
     }
 
-    fn set_times(&mut self, smoother: Smoother, follow: OnePole, hold_frames: u32) {
-        self.attack = smoother.attack;
-        self.release = smoother.release;
+    fn set_times(
+        &mut self,
+        attack: OnePole,
+        release: OnePole,
+        watch: OnePole,
+        follow: OnePole,
+        hold_frames: u32,
+        short_release: bool,
+    ) {
+        self.attack = attack;
+        self.release = release;
+        self.watch = watch;
         self.follow = follow;
         self.hold_frames = hold_frames;
+        self.short_release = short_release;
         self.hold_left = self.hold_left.min(hold_frames);
     }
 
@@ -1056,7 +1126,6 @@ impl RectifiedAverage {
         };
         let mean = self.mean * follow.keep + input * follow.take;
         let mean = if mean < TINY { 0.0 } else { mean };
-        self.trend = trend;
         self.mean = mean;
         self.falling_for = if trend < 0.0 {
             self.falling_for.saturating_add(1)
@@ -1066,6 +1135,13 @@ impl RectifiedAverage {
 
         let band = MOTION_BAND * current;
         let settled = SETTLED_BAND * current;
+        // With a release of `WATCH_MS` or more, the stored trend is exactly
+        // the computed one, as before 0.3.1.
+        self.trend = if self.short_release && trend < -band {
+            -band
+        } else {
+            trend
+        };
         let motion = match self.motion {
             Motion::Steady if trend > band => Motion::Rising,
             Motion::Steady if trend < -band => Motion::Falling,
@@ -1090,6 +1166,8 @@ impl RectifiedAverage {
         } else if self.hold_left > 0 {
             self.hold_left -= 1;
             current
+        } else if self.short_release && trend > settled && current < mean + band {
+            current * self.watch.keep + input * self.watch.take
         } else {
             current * self.release.keep + input * self.release.take
         };
