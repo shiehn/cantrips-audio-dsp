@@ -1156,50 +1156,56 @@ fn read_probes() -> Vec<Probe> {
 }
 
 /// The steady gain of a 1 kHz stereo sine at 48 kHz: output energy over
-/// input energy for the last 100 cycles, after eight time constants.
-fn probe_gain_db(p: &Probe, cycle: &[f64; 48]) -> f64 {
-    const SETTLE: usize = 38_400;
+/// input energy for the last 100 cycles, after eight of the slower of the
+/// attack and release times (and at least 800 ms).
+fn probe_gain_db(p: &Probe, cycle: &[f64; 48], attack_ms: f32, release_ms: f32) -> f64 {
     const MEASURE: usize = 4_800;
+    let settle = ((8.0 * attack_ms.max(release_ms) as f64 * 48.0).ceil() as usize).max(38_400);
     let config = linear(|s| {
         s.threshold_db = (20.0 * p.threshold.log10()) as f32;
         s.kept_fraction = p.kept as f32;
-        s.attack_ms = 100.0;
-        s.release_ms = 100.0;
+        s.attack_ms = attack_ms;
+        s.release_ms = release_ms;
         s.hold_ms = 0.0;
         s.output_gain_db = 0.0;
         s.mix_percent = 100.0;
         s.key_gain_db = 0.0;
     });
     let peak = amp(p.input_dbfs);
-    let x: Vec<f32> = (0..SETTLE + MEASURE)
+    let x: Vec<f32> = (0..settle + MEASURE)
         .map(|n| (peak * cycle[n % 48]) as f32)
         .collect();
     let (mut l, mut r) = (x.clone(), x.clone());
     make(48_000, 2, config)
         .process(&mut [&mut l[..], &mut r[..]])
         .unwrap();
-    let energy = |s: &[f32]| -> f64 { s[SETTLE..].iter().map(|&v| (v as f64).powi(2)).sum() };
+    let energy = |s: &[f32]| -> f64 { s[settle..].iter().map(|&v| (v as f64).powi(2)).sum() };
     10.0 * ((energy(&l) + energy(&r)) / (2.0 * energy(&x))).log10()
 }
 
-#[test]
-fn linear_excess_matches_the_measured_probes() {
+/// Runs the whole probe table at each attack/release pair (ms) and fails
+/// on any probe 0.1 dB or more from the table.
+fn check_probes(times: &[(f32, f32)]) {
     let probes = read_probes();
     assert_eq!(probes.len(), 1608);
     let cycle: [f64; 48] = std::array::from_fn(|n| (std::f64::consts::TAU * n as f64 / 48.0).sin());
     let cycle = &cycle;
+    let jobs: Vec<(f32, f32, &Probe)> = times
+        .iter()
+        .flat_map(|&(a, r)| probes.iter().map(move |p| (a, r, p)))
+        .collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, 16);
-    let per = probes.len().div_ceil(workers);
+    let per = jobs.len().div_ceil(workers);
     let measured: Vec<f64> = std::thread::scope(|scope| {
-        let handles: Vec<_> = probes
+        let handles: Vec<_> = jobs
             .chunks(per)
             .map(|chunk| {
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|p| probe_gain_db(p, cycle))
+                        .map(|&(a, r, p)| probe_gain_db(p, cycle, a, r))
                         .collect::<Vec<f64>>()
                 })
             })
@@ -1212,12 +1218,13 @@ fn linear_excess_matches_the_measured_probes() {
 
     let mut worst = 0.0f64;
     let mut failures = Vec::new();
-    for (p, got) in probes.iter().zip(&measured) {
+    for (&(a, r, p), got) in jobs.iter().zip(&measured) {
         let error = (got - p.gain_db).abs();
         worst = worst.max(error);
         if error.partial_cmp(&0.1) != Some(std::cmp::Ordering::Less) {
             failures.push(format!(
-                "threshold {}, kept {}, input {} dBFS: got {got:.4} dB, table {:.4} dB",
+                "attack {a} ms, release {r} ms, threshold {}, kept {}, input {} dBFS: \
+                 got {got:.4} dB, table {:.4} dB",
                 p.threshold, p.kept, p.input_dbfs, p.gain_db
             ));
         }
@@ -1229,6 +1236,135 @@ fn linear_excess_matches_the_measured_probes() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn linear_excess_matches_the_measured_probes() {
+    check_probes(&[(100.0, 100.0)]);
+}
+
+/// The steady level is the mean magnitude whatever the attack and release,
+/// so the table holds at unequal times too. A detector whose coefficient
+/// follows each frame's rise or fall settles off the mean here: at
+/// 1/100 ms near 0.3 dB away for a -6 dBFS sine at threshold 0.1, kept 0.75.
+#[test]
+fn linear_excess_matches_the_measured_probes_at_unequal_times() {
+    check_probes(&[
+        (1.0, 100.0),
+        (10.0, 300.0),
+        (100.0, 10.0),
+        (0.5, 50.0),
+        (200.0, 20.0),
+    ]);
+}
+
+/// The reduction of a 1 kHz sine at `peak` from frame `from`, one frame at
+/// a time, as metered.
+fn metered_sine(c: &mut Compressor, from: usize, frames: usize, peak: f64) -> Vec<f64> {
+    (from..from + frames)
+        .map(|n| {
+            let mut x = [(peak * (std::f64::consts::TAU * n as f64 / 48.0).sin()) as f32];
+            c.process(&mut [&mut x[..]]).unwrap();
+            c.gain_reduction_db() as f64
+        })
+        .collect()
+}
+
+/// The formula's reduction for a sine at `peak`, with `d` its mean magnitude.
+fn mean_reduction_db(peak: f64, threshold: f64, kept: f64) -> f64 {
+    let d = peak * std::f64::consts::FRAC_2_PI;
+    if d <= threshold {
+        0.0
+    } else {
+        -db((threshold + kept * (d - threshold)) / d)
+    }
+}
+
+/// A 1 kHz sine steps from -40 to -6 dBFS and back. The time to 63.2 % of
+/// the reduction after the rise depends on the attack only, and after the
+/// fall on the release only; the loud reduction is the formula's at the
+/// mean magnitude for every pair.
+#[test]
+fn linear_excess_attack_and_release_are_independent() {
+    let (quiet, loud) = (amp(-40.0), amp(-6.0));
+    let want = mean_reduction_db(loud, 0.1, 0.75);
+    let attacks = [0.5f32, 10.0, 100.0, 200.0];
+    let releases = [10.0f32, 50.0, 300.0];
+    let mut rise = vec![vec![0usize; releases.len()]; attacks.len()];
+    let mut fall = vec![vec![0usize; releases.len()]; attacks.len()];
+    for (i, &a) in attacks.iter().enumerate() {
+        for (j, &r) in releases.iter().enumerate() {
+            let config = linear(|s| {
+                s.threshold_db = -20.0;
+                s.kept_fraction = 0.75;
+                s.attack_ms = a;
+                s.release_ms = r;
+                s.hold_ms = 0.0;
+            });
+            let mut c = make(48_000, 1, config);
+            let before = 12_000;
+            let during = (8.0 * a.max(r) * 48.0) as usize;
+            let after = (4.0 * r * 48.0) as usize;
+            let head = metered_sine(&mut c, 0, before, quiet);
+            assert_eq!(*head.last().unwrap(), 0.0, "{a}/{r}: quiet compressed");
+            let up = metered_sine(&mut c, before, during, loud);
+            let down = metered_sine(&mut c, before + during, after, quiet);
+
+            let loud_gr = *up.last().unwrap();
+            assert!(
+                (loud_gr - want).abs() < 0.02,
+                "{a}/{r} ms: loud reduction {loud_gr:.4} dB, mean formula {want:.4} dB"
+            );
+            rise[i][j] = up.iter().position(|&g| g >= 0.632 * loud_gr).unwrap();
+            fall[i][j] = down.iter().position(|&g| g <= 0.368 * loud_gr).unwrap();
+        }
+    }
+    let flat = |v: &[usize]| {
+        let (lo, hi) = (*v.iter().min().unwrap(), *v.iter().max().unwrap());
+        hi - lo <= 2usize.max(hi * 3 / 100)
+    };
+    for (i, &a) in attacks.iter().enumerate() {
+        assert!(flat(&rise[i]), "attack {a} ms: rise frames {:?} move with release", rise[i]);
+    }
+    for (j, &r) in releases.iter().enumerate() {
+        let column: Vec<usize> = fall.iter().map(|row| row[j]).collect();
+        assert!(flat(&column), "release {r} ms: fall frames {column:?} move with attack");
+    }
+    assert!(rise[0][0] < rise[3][0] && fall[0][0] < fall[0][2]);
+}
+
+/// The steady gain is the formula's at the mean magnitude at extreme
+/// attack, release and hold settings.
+#[test]
+fn linear_excess_steady_level_is_the_mean_for_every_hold() {
+    let peak = amp(-6.0);
+    let want = -mean_reduction_db(peak, 0.1, 0.75);
+    for (attack_ms, release_ms) in [(0.1f32, 300.0f32), (200.0, 10.0), (0.1, 10.0)] {
+        for hold_ms in [0.0f32, 10.0, 50.0] {
+            let config = linear(|s| {
+                s.threshold_db = -20.0;
+                s.kept_fraction = 0.75;
+                s.attack_ms = attack_ms;
+                s.release_ms = release_ms;
+                s.hold_ms = hold_ms;
+            });
+            let settle = (8.0 * attack_ms.max(release_ms) * 48.0) as usize + 4_800;
+            let x: Vec<f32> = (0..settle + 4_800)
+                .map(|n| (peak * (std::f64::consts::TAU * n as f64 / 48.0).sin()) as f32)
+                .collect();
+            let mut c = make(48_000, 1, config);
+            let mut y = x.clone();
+            for block in y.chunks_mut(512) {
+                c.process(&mut [block]).unwrap();
+            }
+            let energy = |s: &[f32]| -> f64 { s[settle..].iter().map(|&v| (v as f64).powi(2)).sum() };
+            let got = 10.0 * (energy(&y) / energy(&x)).log10();
+            assert!(
+                (got - want).abs() < 0.05,
+                "{attack_ms}/{release_ms} ms, hold {hold_ms} ms: {got:.4} dB, want {want:.4} dB"
+            );
+        }
+    }
 }
 
 /// With kept fraction 0 the gain above the threshold is `T / d`, so the
@@ -1280,8 +1416,9 @@ fn rectified_average_rises_with_attack_and_falls_with_release() {
         );
     }
 
-    // A 10 ms hold delays the release by 480 frames, then the release is
-    // timed from its end.
+    // A 10 ms hold: the fall is recognised within about 1.5 ms (moving at
+    // the release rate meanwhile), then the level is held until 480 frames
+    // after the fall began, and the release is timed from there.
     let config = linear(|s| {
         s.threshold_db = -60.0;
         s.kept_fraction = 0.0;
@@ -1292,10 +1429,14 @@ fn rectified_average_rises_with_attack_and_falls_with_release() {
     let mut c = make(48_000, 1, config);
     mono(&mut c, vec![1.0; 24_000]);
     let out = mono(&mut c, vec![0.01; 19_200]);
-    let start = out.iter().position(|&y| y != out[0]).unwrap();
-    assert!((479..=481).contains(&start), "hold {start} frames");
-    let remaining = |y: f32| (level(y, 0.01) - 0.01) / 0.99;
-    let i = out.iter().position(|&y| remaining(y) <= 0.368).unwrap();
+    assert!(level(out[100], 0.01) > 0.98, "fell too far before the hold");
+    let start = (100..out.len()).find(|&i| out[i] != out[100]).unwrap();
+    assert!((479..=481).contains(&start), "hold ends at frame {start}");
+    let held = level(out[start - 1], 0.01);
+    let remaining = |y: f32| (level(y, 0.01) - 0.01) / (held - 0.01);
+    let i = (start..out.len())
+        .find(|&i| remaining(out[i]) <= 0.368)
+        .unwrap();
     let tau = (i - start + 1) as f64 / -remaining(out[i]).ln();
     let measured = tau / 48.0;
     assert!(

@@ -54,6 +54,18 @@ const MIN_PEAK: f32 = 1e-5;
 /// rectified average uses the same bound as a level.
 const SNAP_DB: f64 = 1e-5;
 
+/// How long the rectified average's trend and mean estimates average over,
+/// in ms. Their ripple stays inside the motion band for steady tones from
+/// about 42 Hz up.
+const FOLLOW_MS: f64 = 10.0;
+/// The trend must pass this share of the level to count as a rise or fall.
+const MOTION_BAND: f64 = 0.125;
+/// A rise or fall is over once the trend is within this share of the level
+/// and the level is within the same share of the mean.
+const SETTLED_BAND: f64 = MOTION_BAND / 8.0;
+/// Smaller trends and means count as 0, so they never become subnormal.
+const TINY: f64 = 1e-30;
+
 /// Every bit of an `f32` except the sign.
 const MAGNITUDE_BITS: u32 = 0x7fff_ffff;
 /// The bits of infinity. Finite magnitudes are below this.
@@ -109,13 +121,22 @@ pub enum CurveMode {
     /// ratio of about `1 / k` just above the threshold, tending to 1:1 far
     /// above it. The ratio and knee settings are not used.
     ///
-    /// The detector follows the frame's level (the largest magnitude across
-    /// the channels it reads, as with the default curve), smoothed by the
-    /// attack as it rises and the release as it falls. For a steady signal
-    /// it settles at the mean magnitude: `2 / pi` of the peak for a sine.
-    /// The hold keeps the detector level from falling for the hold time
-    /// (rounded up to whole frames) after it last rose; the release then
-    /// starts from the held level.
+    /// The detector reads the frame's level (the largest magnitude across
+    /// the channels it reads, as with the default curve). It also keeps the
+    /// trend and the mean of that level, each averaged over 10 ms. While the
+    /// trend shows a rise of more than an eighth of the detector level, the
+    /// detector follows the frame level as a plain average at the attack
+    /// time; at all other times it does so at the release time. The rise
+    /// ends once the trend has settled and the detector has reached the
+    /// mean. Each stretch is a linear average of the magnitude, so for a
+    /// steady signal the detector settles at the mean magnitude whatever
+    /// the attack and release: `2 / pi` of the peak for a sine. Changes
+    /// smaller than an eighth of the level move at the release time.
+    ///
+    /// When a fall of more than an eighth is recognised (within about
+    /// 1.5 ms for a large fall), the detector stays where it is until the
+    /// hold time, rounded up to whole frames, has passed since the fall
+    /// began; the release then starts from there.
     LinearExcess,
 }
 
@@ -145,7 +166,9 @@ pub struct CompressorConfig {
     ///
     /// The hold keeps the gain steady between the peaks of a low tone: 10 ms
     /// covers tones from 50 Hz up, and 25 ms covers tones from 20 Hz up. It
-    /// can last up to an eighth longer than set, plus 9 frames.
+    /// can last up to an eighth longer than set, plus 9 frames. Under
+    /// [`CurveMode::LinearExcess`] it delays the release after a fall; see
+    /// there.
     pub hold_ms: f32,
     /// Gain applied to the whole output, -24 to 24 dB. Default 0.
     pub output_gain_db: f32,
@@ -694,7 +717,7 @@ impl Compressor {
                 if self.ramp_left > 0 {
                     self.advance_ramps();
                 }
-                let level = self.detector.next(&self.smoother, *value) as f32;
+                let level = self.detector.next(*value) as f32;
                 *value = if self.handover.active {
                     let reduction = self.hand_over(self.linear.reduction_db(level));
                     self.linear.mixed(db_to_scale(-reduction))
@@ -705,10 +728,9 @@ impl Compressor {
         } else {
             // Only the detector has to run one frame at a time. The compiler
             // can vectorise the gains.
-            let smoother = self.smoother;
             let mut detector = self.detector;
             for value in work.iter_mut() {
-                *value = detector.next(&smoother, *value) as f32;
+                *value = detector.next(*value) as f32;
             }
             self.detector = detector;
             let curve = self.linear;
@@ -752,7 +774,7 @@ impl Compressor {
         }
         match self.config.curve {
             CurveMode::Decibel => self.slope.current * self.smoothed,
-            CurveMode::LinearExcess => self.linear.reduction_db(self.detector.held as f32),
+            CurveMode::LinearExcess => self.linear.reduction_db(self.detector.level as f32),
         }
     }
 
@@ -775,7 +797,7 @@ impl Compressor {
     /// sine's mean magnitude. The peak hold, unused by the other curve, is
     /// cleared.
     fn seed_smoothed(&mut self) {
-        let peak = smaller((self.detector.held * FRAC_PI_2) as f32, MAX_PEAK);
+        let peak = smaller((self.detector.level * FRAC_PI_2) as f32, MAX_PEAK);
         self.smoothed = f64::from(self.curve.overshoot_db(peak));
         self.hold.clear();
     }
@@ -849,7 +871,11 @@ impl Compressor {
         };
         let hold = f64::from(self.config.hold_ms) * frames_per_ms;
         self.hold.set_frames(hold);
-        self.detector.set_hold_frames(whole_frames_up(hold));
+        self.detector.set_times(
+            self.smoother,
+            OnePole::new(FOLLOW_MS * frames_per_ms),
+            whole_frames_up(hold),
+        );
     }
 }
 
@@ -941,79 +967,133 @@ impl LinearCurve {
     }
 }
 
-/// The detector of the linear-excess curve: the smoothed frame level, held
-/// after it falls.
+/// Which way the rectified average is moving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Motion {
+    /// No rise or fall beyond the band: release time.
+    #[default]
+    Steady,
+    /// A rise beyond the band: attack time.
+    Rising,
+    /// A fall beyond the band: hold, then release time.
+    Falling,
+}
+
+/// The detector of the linear-excess curve.
+///
+/// Within each motion the level is a plain one-pole average of the frame
+/// level, whose fixed point for a steady periodic input is the input's mean.
+/// The coefficient changes only when the motion changes, and the motion is
+/// decided from 10 ms averages with a band wider than their ripple, so it
+/// does not follow the waveform. Hence the level settles at the mean
+/// magnitude whatever the attack and release.
 #[derive(Clone, Copy, Debug, Default)]
 struct RectifiedAverage {
-    /// The frame level smoothed by the attack and release. For a steady
-    /// signal this settles at the mean of the level.
-    average: f64,
-    /// The level the curve reads. Never below `average`.
-    held: f64,
-    /// Frames left before `held` may fall.
+    /// The level the curve reads.
+    level: f64,
+    /// The frame level averaged over `FOLLOW_MS`.
+    mean: f64,
+    /// The frame level less `level`, averaged over `FOLLOW_MS`.
+    trend: f64,
+    motion: Motion,
+    /// Frames in a row, up to this one, with a negative trend.
+    falling_for: u32,
+    /// Frames left before a recognised fall may release.
     hold_left: u32,
+
+    attack: OnePole,
+    release: OnePole,
+    follow: OnePole,
     hold_frames: u32,
 }
 
 impl RectifiedAverage {
     fn clear(&mut self) {
         *self = Self {
+            attack: self.attack,
+            release: self.release,
+            follow: self.follow,
             hold_frames: self.hold_frames,
             ..Self::default()
         };
     }
 
     fn seed(&mut self, level: f64) {
-        self.average = level;
-        self.held = level;
+        self.level = level;
+        self.mean = level;
+        self.trend = 0.0;
+        self.motion = Motion::Steady;
+        self.falling_for = 0;
         self.hold_left = 0;
     }
 
-    fn set_hold_frames(&mut self, frames: u32) {
-        self.hold_frames = frames;
-        self.hold_left = self.hold_left.min(frames);
+    fn set_times(&mut self, smoother: Smoother, follow: OnePole, hold_frames: u32) {
+        self.attack = smoother.attack;
+        self.release = smoother.release;
+        self.follow = follow;
+        self.hold_frames = hold_frames;
+        self.hold_left = self.hold_left.min(hold_frames);
     }
 
-    /// Takes the frame level and returns the held level.
-    ///
-    /// While `held` rises with `average`, it is `average`. When `average`
-    /// falls, `held` stays for the hold time, then falls from where it is
-    /// at the release rate towards the frame level, never below `average`,
-    /// so it joins `average` again without a jump. With no hold, and once
-    /// they have joined, `held` is `average`.
+    /// Takes the frame level and returns the detector level.
     #[inline(always)]
-    fn next(&mut self, smoother: &Smoother, level: f32) -> f64 {
-        let level = smaller(level, MAX_PEAK);
-        let joined = self.hold_frames == 0 && self.held <= self.average;
-        let average = smoother.next(self.average, level);
-        self.average = average;
-        if joined {
-            self.held = average;
-            return average;
-        }
-        let held = self.held;
-        let input = f64::from(level);
-        let falling = held * smoother.release.keep + input * smoother.release.take;
-        let lower = if input < held { falling } else { held };
-        let lower = if input == 0.0 && lower < SNAP_DB {
+    fn next(&mut self, level: f32) -> f64 {
+        let input = f64::from(smaller(level, MAX_PEAK));
+        let current = self.level;
+        let follow = self.follow;
+
+        let trend = self.trend * follow.keep + (input - current) * follow.take;
+        let trend = if trend < TINY && trend > -TINY {
             0.0
         } else {
-            lower
+            trend
         };
-        let waiting = self.hold_left > 0;
-        let after = if waiting {
-            held
+        let mean = self.mean * follow.keep + input * follow.take;
+        let mean = if mean < TINY { 0.0 } else { mean };
+        self.trend = trend;
+        self.mean = mean;
+        self.falling_for = if trend < 0.0 {
+            self.falling_for.saturating_add(1)
         } else {
-            larger_f64(lower, average)
+            0
         };
-        let rose = average >= held;
-        self.held = if rose { average } else { after };
-        self.hold_left = if rose {
-            self.hold_frames
+
+        let band = MOTION_BAND * current;
+        let settled = SETTLED_BAND * current;
+        let motion = match self.motion {
+            Motion::Steady if trend > band => Motion::Rising,
+            Motion::Steady if trend < -band => Motion::Falling,
+            Motion::Rising if trend < -band => Motion::Falling,
+            Motion::Rising if trend <= settled && current + settled >= mean => Motion::Steady,
+            Motion::Falling if trend > band => Motion::Rising,
+            Motion::Falling if trend >= -settled && current - settled <= mean => Motion::Steady,
+            same => same,
+        };
+        if motion != Motion::Falling {
+            self.hold_left = 0;
+        } else if self.motion != Motion::Falling {
+            // The fall began `falling_for - 1` frames before this one; the
+            // hold is timed from there.
+            let since = self.falling_for.saturating_sub(1);
+            self.hold_left = self.hold_frames.saturating_sub(since);
+        }
+        self.motion = motion;
+
+        let next = if motion == Motion::Rising {
+            current * self.attack.keep + input * self.attack.take
+        } else if self.hold_left > 0 {
+            self.hold_left -= 1;
+            current
         } else {
-            self.hold_left.saturating_sub(1)
+            current * self.release.keep + input * self.release.take
         };
-        self.held
+        let next = if input == 0.0 && next < SNAP_DB {
+            0.0
+        } else {
+            next
+        };
+        self.level = next;
+        next
     }
 }
 
@@ -1186,11 +1266,6 @@ fn whole_frames_up(frames: f64) -> u32 {
 
 #[inline(always)]
 fn larger(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
-}
-
-#[inline(always)]
-fn larger_f64(a: f64, b: f64) -> f64 {
     if a > b { a } else { b }
 }
 
