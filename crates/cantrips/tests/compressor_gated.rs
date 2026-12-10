@@ -545,6 +545,7 @@ fn silence_settles_to_exact_zero() {
     let config = gated(|s| {
         s.curve = CurveMode::LinearExcess;
         s.threshold_db = -60.0;
+        s.output_gain_db = -6.0;
     });
     let mut c = make(48_000, 1, config);
     mono(&mut c, vec![1.0; 4800]);
