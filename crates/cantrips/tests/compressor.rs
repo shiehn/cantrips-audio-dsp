@@ -1186,8 +1186,7 @@ fn probe_gain_db(p: &Probe, cycle: &[f64; 48]) -> f64 {
 fn linear_excess_matches_the_measured_probes() {
     let probes = read_probes();
     assert_eq!(probes.len(), 1608);
-    let cycle: [f64; 48] =
-        std::array::from_fn(|n| (std::f64::consts::TAU * n as f64 / 48.0).sin());
+    let cycle: [f64; 48] = std::array::from_fn(|n| (std::f64::consts::TAU * n as f64 / 48.0).sin());
     let cycle = &cycle;
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -1216,7 +1215,7 @@ fn linear_excess_matches_the_measured_probes() {
     for (p, got) in probes.iter().zip(&measured) {
         let error = (got - p.gain_db).abs();
         worst = worst.max(error);
-        if !(error < 0.1) {
+        if error.partial_cmp(&0.1) != Some(std::cmp::Ordering::Less) {
             failures.push(format!(
                 "threshold {}, kept {}, input {} dBFS: got {got:.4} dB, table {:.4} dB",
                 p.threshold, p.kept, p.input_dbfs, p.gain_db
@@ -1326,14 +1325,21 @@ fn linear_excess_reads_the_key_with_its_gain() {
 
     // A key at 0.25 with +6.02 dB of key gain reads as 0.5.
     let gained = edit(config, |s| s.key_gain_db = db(2.0) as f32);
-    let out = keyed_mono(&mut make(48_000, 1, gained), vec![0.1; 9600], &vec![0.25; 9600]);
+    let out = keyed_mono(
+        &mut make(48_000, 1, gained),
+        vec![0.1; 9600],
+        &vec![0.25; 9600],
+    );
     let got = out[9599] as f64 / 0.1f32 as f64;
     assert!((got - want).abs() < 1e-4, "gained key: {got}");
 
     // Two key channels read as the larger magnitude each frame.
     let mut x = vec![0.1f32; 9600];
     make(48_000, 1, config)
-        .process_with_sidechain(&mut [&mut x[..]], &[&vec![-0.5; 9600][..], &vec![0.2; 9600][..]])
+        .process_with_sidechain(
+            &mut [&mut x[..]],
+            &[&vec![-0.5; 9600][..], &vec![0.2; 9600][..]],
+        )
         .unwrap();
     let got = x[9599] as f64 / 0.1f32 as f64;
     assert!((got - want).abs() < 1e-4, "two-channel key: {got}");
@@ -1425,7 +1431,10 @@ fn decibel_curve_ignores_the_new_settings() {
     let plain_keyed = keyed_mono(&mut make(48_000, 1, base()), x.clone(), &key);
     for kept in [0.0f32, 1.0] {
         let config = with(|s| s.kept_fraction = kept);
-        assert_eq!(bits(&mono(&mut make(48_000, 1, config), x.clone())), bits(&plain));
+        assert_eq!(
+            bits(&mono(&mut make(48_000, 1, config), x.clone())),
+            bits(&plain)
+        );
         assert_eq!(
             bits(&keyed_mono(&mut make(48_000, 1, config), x.clone(), &key)),
             bits(&plain_keyed)
