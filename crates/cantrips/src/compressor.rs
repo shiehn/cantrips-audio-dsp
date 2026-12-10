@@ -9,6 +9,9 @@
 //!   its change after a step up in level.
 //! - **Release** is the same measure after a step down, timed from the end of
 //!   the hold.
+//! - **Key gain** scales the side-chain level before detection, so it moves
+//!   the effective threshold for the side-chain by its amount. It has no
+//!   effect without a side-chain.
 //!
 //! The audio path uses only basic arithmetic. Its logarithm is the inverse
 //! hyperbolic tangent series and its exponential is the Taylor series, both
@@ -29,6 +32,7 @@ const RELEASE_MS: (f32, f32) = (10.0, 2000.0);
 const HOLD_MS: (f32, f32) = (0.0, 50.0);
 const OUTPUT_GAIN_DB: (f32, f32) = (-24.0, 24.0);
 const MIX_PERCENT: (f32, f32) = (0.0, 100.0);
+const KEY_GAIN_DB: (f32, f32) = (-24.0, 24.0);
 
 /// Frames handled per pass. This has no effect on the output.
 const CHUNK: usize = 64;
@@ -79,8 +83,13 @@ const ROUND: f32 = 12_582_912.0;
 
 /// Settings for a [`Compressor`].
 ///
+/// Start from [`CompressorConfig::new`] (or [`Default::default`], which is
+/// the same) and assign the fields you need. Settings may be added in later
+/// versions, so the struct cannot be built with a literal outside this crate.
+///
 /// Out-of-range values are brought into range. NaN becomes the default.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CompressorConfig {
     /// Level where compression starts, -60 to 0 dBFS. Default -18.
     pub threshold_db: f32,
@@ -102,10 +111,23 @@ pub struct CompressorConfig {
     pub output_gain_db: f32,
     /// Share of compressed sound, 0 to 100 %. Default 100.
     pub mix_percent: f32,
+    /// Gain applied to the side-chain level before detection, -24 to 24 dB.
+    /// Default 0.
+    ///
+    /// A key at level L with key gain G compresses as a key at L + G with
+    /// key gain 0. It has no effect on [`Compressor::process`].
+    pub key_gain_db: f32,
 }
 
 impl Default for CompressorConfig {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompressorConfig {
+    /// The default settings.
+    pub const fn new() -> Self {
         Self {
             threshold_db: -18.0,
             ratio: 4.0,
@@ -115,13 +137,12 @@ impl Default for CompressorConfig {
             hold_ms: 10.0,
             output_gain_db: 0.0,
             mix_percent: 100.0,
+            key_gain_db: 0.0,
         }
     }
-}
 
-impl CompressorConfig {
     fn into_range(self) -> Self {
-        let d = Self::default();
+        let d = Self::new();
         Self {
             threshold_db: in_range(self.threshold_db, THRESHOLD_DB, d.threshold_db),
             ratio: in_range(self.ratio, RATIO, d.ratio),
@@ -131,6 +152,7 @@ impl CompressorConfig {
             hold_ms: in_range(self.hold_ms, HOLD_MS, d.hold_ms),
             output_gain_db: in_range(self.output_gain_db, OUTPUT_GAIN_DB, d.output_gain_db),
             mix_percent: in_range(self.mix_percent, MIX_PERCENT, d.mix_percent),
+            key_gain_db: in_range(self.key_gain_db, KEY_GAIN_DB, d.key_gain_db),
         }
     }
 }
@@ -163,9 +185,10 @@ impl std::error::Error for CompressorError {}
 /// A compressor that applies one shared gain to 1 to 8 channels.
 ///
 /// Processing, setters and [`reset`](Self::reset) do not allocate. Changes to
-/// threshold, ratio, knee, output gain and mix ramp over 20 ms. Changes to
-/// attack, release and hold apply at once without moving the current gain.
-/// Before the first frame after `new` or `reset`, every change applies at once.
+/// threshold, ratio, knee, key gain, output gain and mix ramp over 20 ms.
+/// Changes to attack, release and hold apply at once without moving the
+/// current gain. Before the first frame after `new` or `reset`, every change
+/// applies at once.
 #[derive(Clone, Debug)]
 pub struct Compressor {
     config: CompressorConfig,
@@ -178,6 +201,8 @@ pub struct Compressor {
     knee: Ramp,
     output_db: Ramp,
     mix: Ramp,
+    /// Gain on the side-chain level in dB.
+    key_gain: Ramp,
     /// Frames until every ramp has landed.
     ramp_left: u32,
     /// Whether any frame was processed since `new` or `reset`.
@@ -218,6 +243,7 @@ impl Compressor {
             knee: Ramp::default(),
             output_db: Ramp::default(),
             mix: Ramp::default(),
+            key_gain: Ramp::default(),
             ramp_left: 0,
             started: false,
             curve: Curve::default(),
@@ -232,6 +258,10 @@ impl Compressor {
 
     /// Compresses the channels in place. Zero frames is valid.
     ///
+    /// Each frame, the detector reads the largest sample magnitude across
+    /// the main channels, with NaN, infinite and magnitudes below 1e-30
+    /// counted as 0. Key gain is not applied.
+    ///
     /// # Errors
     ///
     /// Returns [`CompressorError::BufferShape`] if the channel count differs
@@ -242,9 +272,26 @@ impl Compressor {
     }
 
     /// Compresses the channels in place, with the gain controlled only by
-    /// `sidechain`.
+    /// `sidechain`, the key. Zero frames is valid.
     ///
-    /// The side-chain has 1 to 8 channels and need not match the main signal.
+    /// The key has 1 to 8 channels, whatever the main channel count: it may
+    /// have more channels than the main signal, fewer, or the same number.
+    /// Each frame, the key is reduced to one detector level as follows:
+    ///
+    /// 1. Each key sample is taken as its magnitude. NaN, infinite samples
+    ///    and magnitudes below 1e-30 count as 0.
+    /// 2. The level of the frame is the largest of these magnitudes across
+    ///    all key channels. The order and sign of the key channels do not
+    ///    matter, a silent key channel has no effect, and nothing is summed
+    ///    or averaged. The main signal is not read.
+    /// 3. That level is multiplied by the key gain (see
+    ///    [`set_key_gain_db`](Self::set_key_gain_db)).
+    ///
+    /// The level then goes through the hold, the gain curve and the
+    /// smoothing exactly as in [`process`](Self::process), which reads above
+    /// +40 dBFS as +40 dBFS, and the one resulting gain is applied to every
+    /// main channel. The detector state is shared with `process`, so keyed
+    /// and unkeyed blocks may alternate without a jump in gain.
     ///
     /// # Errors
     ///
@@ -315,6 +362,16 @@ impl Compressor {
         self.update_targets();
     }
 
+    /// Sets the gain on the side-chain level before detection, -24 to 24 dB.
+    /// NaN is ignored.
+    ///
+    /// A key at level L with key gain G compresses as a key at L + G with
+    /// key gain 0. It has no effect on [`process`](Self::process).
+    pub fn set_key_gain_db(&mut self, db: f32) {
+        self.config.key_gain_db = in_range(db, KEY_GAIN_DB, self.config.key_gain_db);
+        self.update_targets();
+    }
+
     /// The threshold setting in dBFS.
     pub fn threshold_db(&self) -> f32 {
         self.config.threshold_db
@@ -353,6 +410,11 @@ impl Compressor {
     /// The mix setting in percent.
     pub fn mix_percent(&self) -> f32 {
         self.config.mix_percent
+    }
+
+    /// The key gain setting in dB.
+    pub fn key_gain_db(&self) -> f32 {
+        self.config.key_gain_db
     }
 
     /// Gain reduction at the last processed frame, in dB, before mix and
@@ -402,6 +464,7 @@ impl Compressor {
                     for channel in key {
                         raise_peaks(&mut work, &channel[start..end]);
                     }
+                    self.apply_key_gain(&mut work[..end - start]);
                 }
                 None => {
                     for channel in channels.iter() {
@@ -417,6 +480,31 @@ impl Compressor {
             start = end;
         }
         Ok(())
+    }
+
+    /// Multiplies the key's peak of each frame by the key gain.
+    ///
+    /// At a steady 0 dB the peaks are left untouched. While the key gain
+    /// ramps, a copy of its ramp is stepped here frame by frame; the ramp
+    /// itself moves on by the same frames, with the others, in
+    /// [`peaks_to_gains`](Self::peaks_to_gains), which then takes its
+    /// frame-by-frame branch because `ramp_left` is not 0. Peaks may become
+    /// infinite here; the level is limited to +40 dBFS afterwards.
+    fn apply_key_gain(&self, peaks: &mut [f32]) {
+        if self.key_gain.left == 0 {
+            let scale = db_to_scale(self.key_gain.current);
+            if scale != 1.0 {
+                for peak in peaks.iter_mut() {
+                    *peak *= scale;
+                }
+            }
+        } else {
+            let mut ramp = self.key_gain;
+            for peak in peaks.iter_mut() {
+                ramp.advance();
+                *peak *= db_to_scale(ramp.current);
+            }
+        }
     }
 
     /// Replaces the peak of each frame with its gain.
@@ -460,6 +548,7 @@ impl Compressor {
         self.knee.advance();
         self.output_db.advance();
         self.mix.advance();
+        self.key_gain.advance();
         self.update_curve();
     }
 
@@ -492,13 +581,15 @@ impl Compressor {
         self.knee.retarget(f64::from(c.knee_db), frames);
         self.output_db.retarget(f64::from(c.output_gain_db), frames);
         self.mix.retarget(f64::from(c.mix_percent) / 100.0, frames);
+        self.key_gain.retarget(f64::from(c.key_gain_db), frames);
         self.ramp_left = self
             .threshold
             .left
             .max(self.slope.left)
             .max(self.knee.left)
             .max(self.output_db.left)
-            .max(self.mix.left);
+            .max(self.mix.left)
+            .max(self.key_gain.left);
         self.update_curve();
     }
 
@@ -722,6 +813,12 @@ fn level_db(peak: f32) -> f32 {
     let z2 = z * z;
     let [a, b, c, d] = LOG_SERIES;
     octave as f32 * DB_PER_OCTAVE + z * (a + z2 * (b + z2 * (c + z2 * d)))
+}
+
+/// A gain in dB as a factor. Exactly 1 at 0 dB.
+#[inline(always)]
+fn db_to_scale(db: f64) -> f32 {
+    exp2((db * LOG2_PER_DB) as f32)
 }
 
 /// `2^x` for `x` from -126 to 127. Exactly 1 at 0.

@@ -33,16 +33,28 @@ static GLOBAL: Counting = Counting;
 
 /// A 0 dBFS input gives 20 dB of overshoot and 15 dB of reduction.
 fn base() -> CompressorConfig {
-    CompressorConfig {
-        threshold_db: -20.0,
-        ratio: 4.0,
-        knee_db: 0.0,
-        attack_ms: 1.0,
-        release_ms: 50.0,
-        hold_ms: 10.0,
-        output_gain_db: 0.0,
-        mix_percent: 100.0,
-    }
+    let mut s = CompressorConfig::new();
+    s.threshold_db = -20.0;
+    s.ratio = 4.0;
+    s.knee_db = 0.0;
+    s.attack_ms = 1.0;
+    s.release_ms = 50.0;
+    s.hold_ms = 10.0;
+    s.output_gain_db = 0.0;
+    s.mix_percent = 100.0;
+    s.key_gain_db = 0.0;
+    s
+}
+
+/// `config` with the changes made by `change`.
+fn edit(mut config: CompressorConfig, change: impl FnOnce(&mut CompressorConfig)) -> CompressorConfig {
+    change(&mut config);
+    config
+}
+
+/// [`base`] with the changes made by `change`.
+fn with(change: impl FnOnce(&mut CompressorConfig)) -> CompressorConfig {
+    edit(base(), change)
 }
 
 fn make(rate: u32, channels: usize, config: CompressorConfig) -> Compressor {
@@ -52,6 +64,30 @@ fn make(rate: u32, channels: usize, config: CompressorConfig) -> Compressor {
 fn mono(c: &mut Compressor, mut x: Vec<f32>) -> Vec<f32> {
     c.process(&mut [&mut x[..]]).unwrap();
     x
+}
+
+fn keyed_mono(c: &mut Compressor, mut x: Vec<f32>, key: &[f32]) -> Vec<f32> {
+    c.process_with_sidechain(&mut [&mut x[..]], &[key]).unwrap();
+    x
+}
+
+/// Runs `main` with `key` through `c` in blocks of `block` frames.
+fn keyed_blocks(
+    c: &mut Compressor,
+    mut main: Vec<Vec<f32>>,
+    key: &[Vec<f32>],
+    block: usize,
+) -> Vec<Vec<f32>> {
+    let frames = main[0].len();
+    let mut at = 0;
+    while at < frames {
+        let end = (at + block).min(frames);
+        let mut chans: Vec<&mut [f32]> = main.iter_mut().map(|ch| &mut ch[at..end]).collect();
+        let keys: Vec<&[f32]> = key.iter().map(|ch| &ch[at..end]).collect();
+        c.process_with_sidechain(&mut chans, &keys).unwrap();
+        at = end;
+    }
+    main
 }
 
 fn db(x: f64) -> f64 {
@@ -77,6 +113,10 @@ fn bits(x: &[f32]) -> Vec<u32> {
     x.iter().map(|v| v.to_bits()).collect()
 }
 
+fn all_bits(x: &[Vec<f32>]) -> Vec<Vec<u32>> {
+    x.iter().map(|ch| bits(ch)).collect()
+}
+
 /// Integer-generated noise, identical on every platform.
 fn noise(frames: usize, mut seed: u32, peak: f32) -> Vec<f32> {
     (0..frames)
@@ -86,6 +126,15 @@ fn noise(frames: usize, mut seed: u32, peak: f32) -> Vec<f32> {
             seed ^= seed << 5;
             ((seed as i32) >> 8) as f32 / 8_388_608.0 * peak
         })
+        .collect()
+}
+
+/// Noise in segments of `seg` frames, each at its own peak (the peaks repeat in order).
+fn stepped(frames: usize, seed: u32, seg: usize, peaks: &[f32]) -> Vec<f32> {
+    let n = noise(frames, seed, 1.0);
+    n.iter()
+        .enumerate()
+        .map(|(i, x)| x * peaks[(i / seg) % peaks.len()])
         .collect()
 }
 
@@ -123,11 +172,10 @@ fn block_size_does_not_change_output() {
             let mut c = make(
                 48_000,
                 1,
-                CompressorConfig {
-                    knee_db: 6.0,
-                    hold_ms,
-                    ..base()
-                },
+                with(|s| {
+                    s.knee_db = 6.0;
+                    s.hold_ms = hold_ms;
+                }),
             );
             let mut x = input.clone();
             let (first, second) = x.split_at_mut(10_000);
@@ -157,14 +205,7 @@ fn block_size_does_not_change_output() {
 fn attack_is_within_ten_percent_at_every_rate() {
     for rate in [8_000u32, 44_100, 48_000, 96_000, 192_000] {
         for ms in [0.1f32, 1.0, 10.0, 200.0] {
-            let mut c = make(
-                rate,
-                1,
-                CompressorConfig {
-                    attack_ms: ms,
-                    ..base()
-                },
-            );
+            let mut c = make(rate, 1, with(|s| s.attack_ms = ms));
             mono(&mut c, vec![0.01; 1000]);
             let frames = (rate as f64 * ms as f64 / 1000.0 * 2.0) as usize + 10;
             let out = mono(&mut c, vec![1.0; frames]);
@@ -186,14 +227,7 @@ fn attack_is_within_ten_percent_at_every_rate() {
 fn release_and_hold_are_correct_at_every_rate() {
     for rate in [8_000u32, 44_100, 48_000, 96_000, 192_000] {
         for ms in [10.0f32, 100.0, 2000.0] {
-            let mut c = make(
-                rate,
-                1,
-                CompressorConfig {
-                    release_ms: ms,
-                    ..base()
-                },
-            );
+            let mut c = make(rate, 1, with(|s| s.release_ms = ms));
             mono(&mut c, vec![1.0; rate as usize / 10]);
             let frames = (rate as f64 * (ms as f64 * 1.5 + 30.0) / 1000.0) as usize;
             let out = mono(&mut c, vec![0.01; frames]);
@@ -220,25 +254,21 @@ fn release_and_hold_are_correct_at_every_rate() {
 
 #[test]
 fn zero_hold_releases_at_once() {
-    let mut c = make(
-        48_000,
-        1,
-        CompressorConfig {
-            hold_ms: 0.0,
-            ..base()
-        },
-    );
+    let mut c = make(48_000, 1, with(|s| s.hold_ms = 0.0));
     mono(&mut c, vec![1.0; 4800]);
     let before = c.gain_reduction_db();
     mono(&mut c, vec![0.01; 1]);
     assert!(c.gain_reduction_db() < before);
 }
 
+/// Counts allocator calls; locks and system calls are not observed by this
+/// check, but none of these calls take a lock or make a system call.
 #[test]
 fn audio_thread_calls_do_not_allocate() {
     let mut c = make(48_000, 2, base());
     let (mut l, mut r) = (noise(512, 4, 1.0), noise(512, 5, 1.0));
     let key = noise(512, 6, 1.0);
+    let key2 = noise(512, 7, 0.5);
 
     let before = ALLOCATOR_CALLS.with(|n| n.get());
     let a = c.process(&mut [&mut l[..], &mut r[..]]);
@@ -251,10 +281,20 @@ fn audio_thread_calls_do_not_allocate() {
     c.set_output_gain_db(3.0);
     c.set_mix_percent(50.0);
     let b = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..]]);
+    // A key gain ramp, crossing keyed and unkeyed blocks, then steady.
+    c.set_key_gain_db(12.0);
+    let d = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..], &key2[..]]);
+    let e = c.process(&mut [&mut l[..], &mut r[..]]);
+    let f = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..], &key2[..]]);
+    let g = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key2[..]]);
+    let kept = c.key_gain_db();
     c.reset();
+    let h = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..]]);
     let after = ALLOCATOR_CALLS.with(|n| n.get());
 
-    assert!(a.is_ok() && b.is_ok());
+    assert!(a.is_ok() && b.is_ok() && d.is_ok() && e.is_ok());
+    assert!(f.is_ok() && g.is_ok() && h.is_ok());
+    assert_eq!(kept, 12.0);
     assert_eq!(before, after);
 }
 
@@ -315,18 +355,30 @@ fn reset_matches_a_new_compressor() {
     used.reset();
     assert_eq!(used.gain_reduction_db(), 0.0);
 
-    let mut fresh = make(
-        48_000,
-        1,
-        CompressorConfig {
-            threshold_db: -40.0,
-            ..base()
-        },
-    );
+    let mut fresh = make(48_000, 1, with(|s| s.threshold_db = -40.0));
     let x = noise(5000, 9, 1.0);
     assert_eq!(
         bits(&mono(&mut used, x.clone())),
         bits(&mono(&mut fresh, x))
+    );
+}
+
+#[test]
+fn reset_keeps_key_gain() {
+    let mut used = make(48_000, 1, base());
+    used.set_key_gain_db(9.0);
+    keyed_mono(&mut used, noise(5000, 70, 0.5), &noise(5000, 71, 0.5));
+    used.set_key_gain_db(-3.0);
+    keyed_mono(&mut used, noise(100, 72, 0.5), &noise(100, 73, 0.5)); // part-way through the ramp
+    used.reset();
+    assert_eq!(used.key_gain_db(), -3.0);
+    assert_eq!(used.gain_reduction_db(), 0.0);
+
+    let mut fresh = make(48_000, 1, with(|s| s.key_gain_db = -3.0));
+    let (x, key) = (noise(5000, 74, 0.5), noise(5000, 75, 0.8));
+    assert_eq!(
+        bits(&keyed_mono(&mut used, x.clone(), &key)),
+        bits(&keyed_mono(&mut fresh, x, &key))
     );
 }
 
@@ -338,14 +390,23 @@ fn settings_made_before_any_audio_apply_at_once() {
     let mut b = make(
         48_000,
         1,
-        CompressorConfig {
-            threshold_db: -40.0,
-            output_gain_db: 6.0,
-            ..CompressorConfig::default()
-        },
+        edit(CompressorConfig::default(), |s| {
+            s.threshold_db = -40.0;
+            s.output_gain_db = 6.0;
+        }),
     );
     let x = noise(2000, 10, 1.0);
     assert_eq!(bits(&mono(&mut a, x.clone())), bits(&mono(&mut b, x)));
+
+    // Key gain too.
+    let mut a = make(48_000, 1, base());
+    a.set_key_gain_db(10.0);
+    let mut b = make(48_000, 1, with(|s| s.key_gain_db = 10.0));
+    let (x, key) = (noise(2000, 11, 0.3), noise(2000, 12, 0.3));
+    assert_eq!(
+        bits(&keyed_mono(&mut a, x.clone(), &key)),
+        bits(&keyed_mono(&mut b, x, &key))
+    );
 }
 
 /// With constant input, any click is a step between neighbouring outputs.
@@ -359,54 +420,41 @@ fn assert_no_step(name: &str, out: &[f32]) {
     }
 }
 
+fn hard() -> CompressorConfig {
+    with(|s| {
+        s.threshold_db = -60.0;
+        s.ratio = 20.0;
+        s.attack_ms = 0.1;
+        s.release_ms = 10.0;
+    })
+}
+
 #[test]
 fn changing_a_setting_does_not_click() {
     type Change = fn(&mut Compressor);
-    let hard = CompressorConfig {
-        threshold_db: -60.0,
-        ratio: 20.0,
-        attack_ms: 0.1,
-        release_ms: 10.0,
-        ..base()
-    };
+    let hard = hard();
     let cases: [(&str, CompressorConfig, Change); 10] = [
         ("threshold up", hard, |c| c.set_threshold_db(0.0)),
         (
             "threshold down",
-            CompressorConfig {
-                threshold_db: 0.0,
-                ..hard
-            },
+            edit(hard, |s| s.threshold_db = 0.0),
             |c| c.set_threshold_db(-60.0),
         ),
         ("ratio down", hard, |c| c.set_ratio(1.0)),
-        ("ratio up", CompressorConfig { ratio: 1.0, ..hard }, |c| {
+        ("ratio up", edit(hard, |s| s.ratio = 1.0), |c| {
             c.set_ratio(20.0)
         }),
-        (
-            "knee",
-            CompressorConfig {
-                threshold_db: -1.0,
-                ..hard
-            },
-            |c| c.set_knee_db(24.0),
-        ),
+        ("knee", edit(hard, |s| s.threshold_db = -1.0), |c| {
+            c.set_knee_db(24.0)
+        }),
         (
             "output gain",
-            CompressorConfig {
-                output_gain_db: -24.0,
-                ..hard
-            },
+            edit(hard, |s| s.output_gain_db = -24.0),
             |c| c.set_output_gain_db(24.0),
         ),
-        (
-            "mix",
-            CompressorConfig {
-                mix_percent: 0.0,
-                ..hard
-            },
-            |c| c.set_mix_percent(100.0),
-        ),
+        ("mix", edit(hard, |s| s.mix_percent = 0.0), |c| {
+            c.set_mix_percent(100.0)
+        }),
         ("attack", hard, |c| c.set_attack_ms(200.0)),
         ("release", hard, |c| c.set_release_ms(2000.0)),
         ("hold", hard, |c| c.set_hold_ms(50.0)),
@@ -420,19 +468,24 @@ fn changing_a_setting_does_not_click() {
     }
 
     // Change release during recovery.
-    let mut c = make(
-        48_000,
-        1,
-        CompressorConfig {
-            release_ms: 2000.0,
-            ..base()
-        },
-    );
+    let mut c = make(48_000, 1, with(|s| s.release_ms = 2000.0));
     mono(&mut c, vec![0.9; 4800]);
     let mut out = mono(&mut c, vec![0.09; 1000]);
     c.set_release_ms(10.0);
     out.extend(mono(&mut c, vec![0.09; 4800]));
     assert_no_step("release during recovery", &out);
+}
+
+#[test]
+fn changing_key_gain_does_not_click() {
+    let key = vec![0.9f32; 48_000];
+    for (from, to) in [(-24.0f32, 24.0f32), (24.0, -24.0)] {
+        let mut c = make(48_000, 1, edit(hard(), |s| s.key_gain_db = from));
+        let mut out = keyed_mono(&mut c, vec![0.9; 24_000], &key[..24_000]).split_off(23_000);
+        c.set_key_gain_db(to);
+        out.extend(keyed_mono(&mut c, vec![0.9; 48_000], &key));
+        assert_no_step(&format!("key gain {from} to {to}"), &out);
+    }
 }
 
 #[test]
@@ -454,37 +507,38 @@ fn non_finite_input_acts_like_zero() {
     assert_eq!(bits(&a), bits(&b));
 
     // Also at unity gain, where finite samples keep their bits.
-    let unity = CompressorConfig {
-        ratio: 1.0,
-        ..base()
-    };
+    let unity = with(|s| s.ratio = 1.0);
     let a = mono(&mut make(48_000, 1, unity), bad.clone());
     assert_eq!(bits(&a), bits(&zeroed));
 
-    // And in the side-chain.
-    let (mut x, mut y) = (clean.clone(), clean);
-    make(48_000, 1, base())
-        .process_with_sidechain(&mut [&mut x[..]], &[&bad[..]])
-        .unwrap();
-    make(48_000, 1, base())
-        .process_with_sidechain(&mut [&mut y[..]], &[&zeroed[..]])
-        .unwrap();
-    assert_eq!(bits(&x), bits(&y));
+    // And in the side-chain, with and without key gain.
+    for key_gain_db in [0.0f32, 24.0] {
+        let config = with(|s| s.key_gain_db = key_gain_db);
+        let (mut x, mut y) = (clean.clone(), clean.clone());
+        make(48_000, 1, config)
+            .process_with_sidechain(&mut [&mut x[..]], &[&bad[..]])
+            .unwrap();
+        make(48_000, 1, config)
+            .process_with_sidechain(&mut [&mut y[..]], &[&zeroed[..]])
+            .unwrap();
+        assert!(x.iter().all(|v| v.is_finite()));
+        assert_eq!(bits(&x), bits(&y));
+    }
 }
 
 #[test]
 fn huge_finite_input_stays_finite_and_recovers() {
-    let mut c = make(
-        48_000,
-        1,
-        CompressorConfig {
-            output_gain_db: 24.0,
-            ..base()
-        },
-    );
+    let mut c = make(48_000, 1, with(|s| s.output_gain_db = 24.0));
     let out = mono(&mut c, vec![f32::MAX, -f32::MAX, f32::MAX]);
     assert!(out.iter().all(|x| x.is_finite()));
     mono(&mut c, vec![0.01; 48_000]);
+    assert_eq!(c.gain_reduction_db(), 0.0);
+
+    // A huge key with the largest key gain.
+    let mut c = make(48_000, 1, with(|s| s.key_gain_db = 24.0));
+    let out = keyed_mono(&mut c, vec![0.5; 3], &[f32::MAX, -f32::MAX, f32::MAX]);
+    assert!(out.iter().all(|x| x.is_finite() && *x > 0.0));
+    keyed_mono(&mut c, vec![0.01; 48_000], &[0.0; 48_000]);
     assert_eq!(c.gain_reduction_db(), 0.0);
 }
 
@@ -492,7 +546,7 @@ fn huge_finite_input_stays_finite_and_recovers() {
 fn settings_are_brought_into_range() {
     type Set = fn(&mut Compressor, f32);
     type Get = fn(&Compressor) -> f32;
-    let settings: [(Set, Get, f32, f32); 8] = [
+    let settings: [(Set, Get, f32, f32); 9] = [
         (
             Compressor::set_threshold_db,
             Compressor::threshold_db,
@@ -521,6 +575,12 @@ fn settings_are_brought_into_range() {
             0.0,
             100.0,
         ),
+        (
+            Compressor::set_key_gain_db,
+            Compressor::key_gain_db,
+            -24.0,
+            24.0,
+        ),
     ];
     let mut c = make(48_000, 1, base());
     for (set, get, low, high) in settings {
@@ -539,26 +599,53 @@ fn settings_are_brought_into_range() {
     let c = make(
         48_000,
         1,
-        CompressorConfig {
-            ratio: 100.0,
-            attack_ms: f32::NAN,
-            ..base()
-        },
+        with(|s| {
+            s.ratio = 100.0;
+            s.attack_ms = f32::NAN;
+            s.key_gain_db = f32::NAN;
+        }),
     );
     assert_eq!(c.ratio(), 20.0);
     assert_eq!(c.attack_ms(), CompressorConfig::default().attack_ms);
+    assert_eq!(c.key_gain_db(), 0.0);
+}
+
+#[test]
+fn key_gain_setter_clamps_and_ignores_nan() {
+    assert_eq!(CompressorConfig::new().key_gain_db, 0.0);
+    assert_eq!(CompressorConfig::default(), CompressorConfig::new());
+
+    let mut c = make(48_000, 1, base());
+    assert_eq!(c.key_gain_db(), 0.0);
+    c.set_key_gain_db(5.5);
+    assert_eq!(c.key_gain_db(), 5.5);
+    c.set_key_gain_db(f32::NAN);
+    assert_eq!(c.key_gain_db(), 5.5);
+
+    for v in [-24.001, -1e9, f32::NEG_INFINITY] {
+        c.set_key_gain_db(v);
+        assert_eq!(c.key_gain_db(), -24.0);
+    }
+    c.set_key_gain_db(f32::NAN);
+    assert_eq!(c.key_gain_db(), -24.0);
+    for v in [24.001, 1e9, f32::INFINITY] {
+        c.set_key_gain_db(v);
+        assert_eq!(c.key_gain_db(), 24.0);
+    }
+    c.set_key_gain_db(f32::NAN);
+    assert_eq!(c.key_gain_db(), 24.0);
+    c.set_key_gain_db(-24.0);
+    assert_eq!(c.key_gain_db(), -24.0);
+
+    for (given, kept) in [(100.0f32, 24.0f32), (-100.0, -24.0), (7.25, 7.25)] {
+        let c = make(48_000, 1, with(|s| s.key_gain_db = given));
+        assert_eq!(c.key_gain_db(), kept);
+    }
 }
 
 #[test]
 fn silence_settles_to_exact_zero() {
-    let mut c = make(
-        48_000,
-        1,
-        CompressorConfig {
-            output_gain_db: -6.0,
-            ..base()
-        },
-    );
+    let mut c = make(48_000, 1, with(|s| s.output_gain_db = -6.0));
     mono(&mut c, vec![1.0; 4800]);
     mono(&mut c, vec![0.0; 48_000]);
     assert_eq!(c.gain_reduction_db(), 0.0);
@@ -572,16 +659,27 @@ fn meter_reads_reduction_before_mix_and_output_gain() {
         let mut c = make(
             48_000,
             1,
-            CompressorConfig {
-                mix_percent,
-                output_gain_db,
-                ..base()
-            },
+            with(|s| {
+                s.mix_percent = mix_percent;
+                s.output_gain_db = output_gain_db;
+            }),
         );
         assert_eq!(c.gain_reduction_db(), 0.0);
         mono(&mut c, vec![1.0; 4800]);
         assert!((c.gain_reduction_db() - 15.0).abs() < 0.01);
     }
+}
+
+#[test]
+fn meter_reads_the_applied_reduction_with_a_key() {
+    // A -6 dBFS key with +6 dB of key gain reads as 0 dBFS: 15 dB of reduction.
+    let mut c = make(48_000, 1, with(|s| s.key_gain_db = 6.0));
+    let key = vec![amp(-6.0) as f32; 4800];
+    let out = keyed_mono(&mut c, vec![0.1; 4800], &key);
+    let meter = c.gain_reduction_db() as f64;
+    assert!((meter - 15.0).abs() < 0.01, "meter {meter}");
+    let applied = -db(out[4799] as f64 / 0.1f32 as f64);
+    assert!((applied - meter).abs() < 0.001, "applied {applied}, meter {meter}");
 }
 
 #[test]
@@ -608,14 +706,13 @@ fn steady_tone_is_within_a_tenth_of_a_db_of_the_sample_peak() {
         {
             // With this phase, the 12 kHz samples miss the true peak by 3 dB.
             for hz in [50.0f64, 100.0, 997.0, 5000.0, 12_000.0] {
-                let config = CompressorConfig {
-                    threshold_db,
-                    ratio,
-                    knee_db,
-                    attack_ms,
-                    release_ms,
-                    ..base()
-                };
+                let config = with(|s| {
+                    s.threshold_db = threshold_db;
+                    s.ratio = ratio;
+                    s.knee_db = knee_db;
+                    s.attack_ms = attack_ms;
+                    s.release_ms = release_ms;
+                });
                 let x: Vec<f32> = (0..144_000)
                     .map(|n| {
                         let turns = hz * n as f64 / 48_000.0 + 0.125;
@@ -643,14 +740,7 @@ fn steady_tone_is_within_a_tenth_of_a_db_of_the_sample_peak() {
 fn knee_follows_the_stated_curve() {
     for knee in [0.0f64, 6.0, 24.0] {
         for d in [-13.0f64, -6.0, -2.0, 0.0, 2.0, 6.0, 13.0] {
-            let mut c = make(
-                48_000,
-                1,
-                CompressorConfig {
-                    knee_db: knee as f32,
-                    ..base()
-                },
-            );
+            let mut c = make(48_000, 1, with(|s| s.knee_db = knee as f32));
             mono(&mut c, vec![amp(-20.0 + d) as f32; 4800]);
             let got = c.gain_reduction_db() as f64;
             assert!(
@@ -679,16 +769,16 @@ fn gain_is_within_a_thousandth_of_a_db() {
                 for (mix_percent, output_gain_db) in
                     [(100.0f32, 0.0f32), (100.0, 24.0), (30.0, -24.0)]
                 {
-                    let config = CompressorConfig {
-                        threshold_db,
-                        ratio,
-                        knee_db,
-                        attack_ms: 0.1,
-                        release_ms: 10.0,
-                        hold_ms: 0.0,
-                        output_gain_db,
-                        mix_percent,
-                    };
+                    let config = with(|s| {
+                        s.threshold_db = threshold_db;
+                        s.ratio = ratio;
+                        s.knee_db = knee_db;
+                        s.attack_ms = 0.1;
+                        s.release_ms = 10.0;
+                        s.hold_ms = 0.0;
+                        s.output_gain_db = output_gain_db;
+                        s.mix_percent = mix_percent;
+                    });
                     let out = mono(&mut make(8_000, 1, config), input.clone());
                     for (&x, y) in levels.iter().zip(out.chunks(STEP)) {
                         let d = db(x as f64) - threshold_db as f64;
@@ -709,10 +799,7 @@ fn gain_is_within_a_thousandth_of_a_db() {
     // Every output gain, with nothing compressed.
     for i in 0..=480 {
         let output_gain_db = (i - 240) as f32 / 10.0;
-        let config = CompressorConfig {
-            output_gain_db,
-            ..base()
-        };
+        let config = with(|s| s.output_gain_db = output_gain_db);
         let y = mono(&mut make(48_000, 1, config), vec![0.0625]);
         let error = (db(y[0] as f64 / 0.0625) - output_gain_db as f64).abs();
         assert!(
@@ -729,24 +816,16 @@ fn one_to_one_is_bit_exact() {
     let mut x = noise(10_000, 12, 4.0);
     x.extend([0.0, -0.0, 1e-40, -1e-40, f32::MAX, f32::MIN_POSITIVE]);
     for mix_percent in [0.0, 0.1, 37.0, 100.0] {
-        let config = CompressorConfig {
-            ratio: 1.0,
-            mix_percent,
-            ..base()
-        };
+        let config = with(|s| {
+            s.ratio = 1.0;
+            s.mix_percent = mix_percent;
+        });
         let y = mono(&mut make(48_000, 1, config), x.clone());
         assert_eq!(bits(&y), bits(&x));
     }
 
     // Changing to 1:1 does not wait for a long release.
-    let mut c = make(
-        48_000,
-        1,
-        CompressorConfig {
-            release_ms: 2000.0,
-            ..base()
-        },
-    );
+    let mut c = make(48_000, 1, with(|s| s.release_ms = 2000.0));
     mono(&mut c, vec![1.0; 4800]);
     c.set_ratio(1.0);
     mono(&mut c, vec![1.0; 961]); // the 20 ms ramp
@@ -775,11 +854,10 @@ fn mix_and_output_gain_follow_the_formula() {
         let mut c = make(
             48_000,
             1,
-            CompressorConfig {
-                mix_percent: mix as f32,
-                output_gain_db: gain as f32,
-                ..base()
-            },
+            with(|s| {
+                s.mix_percent = mix as f32;
+                s.output_gain_db = gain as f32;
+            }),
         );
         let got = mono(&mut c, vec![1.0; 4800])[4799] as f64;
         let want = amp(gain) * (1.0 - mix / 100.0 * (1.0 - amp(-15.0)));
@@ -808,6 +886,213 @@ fn sidechain_replaces_the_main_signal_as_control() {
     assert_eq!(bits(&y), bits(&x));
 }
 
+// ---------- key gain and the multi-channel key ----------
+
+/// A key at level L with key gain G compresses as a key at L + G with key
+/// gain 0. The tolerance, 1e-4 of the sample (under 0.001 dB), allows for
+/// the rounding of the two routes to the same level.
+#[test]
+fn key_gain_moves_the_threshold_by_its_amount() {
+    const F: usize = 24_000;
+    let main = noise(F, 60, 0.5);
+    let shape = stepped(F, 61, 3_000, &[0.0, 1.0, 0.25, 0.7]);
+    let at = |level_db: f64| -> Vec<f32> {
+        let a = amp(level_db) as f32;
+        shape.iter().map(|x| x * a).collect()
+    };
+    let config = with(|s| s.knee_db = 6.0);
+    for (level_db, gain_db) in [
+        (-30.0f64, 24.0f64),
+        (-18.0, 12.0),
+        (-6.0, 6.0),
+        (0.0, -6.0),
+        (6.0, -12.0),
+        (12.0, -24.0),
+    ] {
+        let mut c = make(48_000, 1, edit(config, |s| s.key_gain_db = gain_db as f32));
+        let gained = keyed_mono(&mut c, main.clone(), &at(level_db));
+        let moved = keyed_mono(&mut make(48_000, 1, config), main.clone(), &at(level_db + gain_db));
+        for (i, (a, b)) in gained.iter().zip(&moved).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * a.abs().max(b.abs()),
+                "L {level_db}, G {gain_db}: frame {i}: {a} against {b}"
+            );
+        }
+        // The key really compressed.
+        assert!(
+            gained.iter().zip(&main).any(|(y, x)| y.abs() < 0.9 * x.abs()),
+            "L {level_db}, G {gain_db}: no compression"
+        );
+    }
+}
+
+#[test]
+fn key_gain_does_not_touch_the_unkeyed_path() {
+    let x = stepped(20_000, 110, 2_000, &[0.05, 1.0, 0.3]);
+    let plain = mono(&mut make(48_000, 1, base()), x.clone());
+    for key_gain_db in [-24.0f32, 24.0] {
+        let set = mono(&mut make(48_000, 1, with(|s| s.key_gain_db = key_gain_db)), x.clone());
+        assert_eq!(bits(&set), bits(&plain), "key gain {key_gain_db}");
+    }
+
+    // Changed mid-stream, so its ramp runs during unkeyed audio.
+    let mut c = make(48_000, 1, base());
+    let mut y = mono(&mut c, x[..10_000].to_vec());
+    c.set_key_gain_db(-24.0);
+    y.extend(mono(&mut c, x[10_000..].to_vec()));
+    assert_eq!(bits(&y), bits(&plain));
+}
+
+/// Each frame's level for the documented rule: the largest magnitude across
+/// the key channels, with NaN and infinite samples counted as 0.
+fn loudest_each_frame(key: &[Vec<f32>]) -> Vec<f32> {
+    (0..key[0].len())
+        .map(|i| {
+            key.iter()
+                .map(|ch| {
+                    let v = ch[i].abs();
+                    if v.is_finite() { v } else { 0.0 }
+                })
+                .fold(0.0f32, f32::max)
+        })
+        .collect()
+}
+
+#[test]
+fn a_multi_channel_key_is_read_as_its_loudest_channel_each_frame() {
+    const F: usize = 24_000;
+    // More key channels than main, fewer, and the same number.
+    for (mains, keys) in [(2usize, 5usize), (1, 8), (4, 2), (8, 1), (3, 3)] {
+        for key_gain_db in [0.0f32, 6.0] {
+            let main: Vec<Vec<f32>> = (0..mains).map(|i| noise(F, 80 + i as u32, 0.3)).collect();
+            let mut key: Vec<Vec<f32>> = (0..keys)
+                .map(|i| stepped(F, 90 + i as u32, 1_000 + 700 * i, &[0.0, 1.0, 0.2, 0.6]))
+                .collect();
+            // Unusable samples in one channel count as 0.
+            for (i, v) in [
+                (100, f32::NAN),
+                (2_000, f32::INFINITY),
+                (3_000, f32::NEG_INFINITY),
+                (4_000, 1e-35),
+                (5_000, -1e-40),
+            ] {
+                key[0][i] = v;
+            }
+            let config = with(|s| {
+                s.knee_db = 6.0;
+                s.key_gain_db = key_gain_db;
+            });
+            let run = |key: &[Vec<f32>]| {
+                keyed_blocks(&mut make(48_000, mains, config), main.clone(), key, 128)
+            };
+            let name = format!("{mains} main, {keys} key, key gain {key_gain_db}");
+
+            let expected = all_bits(&run(&[loudest_each_frame(&key)]));
+            assert_eq!(all_bits(&run(&key)), expected, "{name}");
+
+            // Channel order and sign do not matter.
+            let mut other = key.clone();
+            other.reverse();
+            for ch in other.iter_mut() {
+                for v in ch.iter_mut() {
+                    *v = -*v;
+                }
+            }
+            assert_eq!(all_bits(&run(&other)), expected, "{name}, reordered");
+
+            // A silent extra channel has no effect.
+            if keys < 8 {
+                let mut padded = key.clone();
+                padded.push(vec![0.0; F]);
+                assert_eq!(all_bits(&run(&padded)), expected, "{name}, padded");
+            }
+        }
+    }
+}
+
+/// With the key equal to the main signal, keyed and unkeyed blocks see the
+/// same detector input, so alternating them must match an unkeyed run bit
+/// for bit. This holds only if every bit of detector state carries over.
+#[test]
+fn keyed_and_unkeyed_blocks_share_one_detector() {
+    const F: usize = 30_000;
+    let sizes = [100usize, 37, 480, 64, 1000, 7, 513];
+    for channels in [1usize, 2] {
+        let main: Vec<Vec<f32>> = (0..channels)
+            .map(|i| stepped(F, 100 + i as u32, 2_500, &[0.05, 1.0, 0.3, 0.8]))
+            .collect();
+        let config = with(|s| s.knee_db = 6.0);
+
+        let mut reference = main.clone();
+        {
+            let mut refs: Vec<&mut [f32]> =
+                reference.iter_mut().map(|v| v.as_mut_slice()).collect();
+            make(48_000, channels, config).process(&mut refs).unwrap();
+        }
+
+        let mut mixed = main.clone();
+        let mut c = make(48_000, channels, config);
+        let (mut at, mut keyed, mut n) = (0, false, 0);
+        while at < F {
+            let end = (at + sizes[n % sizes.len()]).min(F);
+            let key: Vec<&[f32]> = main.iter().map(|ch| &ch[at..end]).collect();
+            let mut chans: Vec<&mut [f32]> = mixed.iter_mut().map(|ch| &mut ch[at..end]).collect();
+            if keyed {
+                c.process_with_sidechain(&mut chans, &key).unwrap();
+            } else {
+                c.process(&mut chans).unwrap();
+            }
+            at = end;
+            keyed = !keyed;
+            n += 1;
+        }
+        assert_eq!(all_bits(&mixed), all_bits(&reference), "{channels} channels");
+    }
+}
+
+/// With a key at a different level, each frame's change in gain reduction
+/// stays within what one step of the attack or release smoothing allows.
+#[test]
+fn switching_between_keyed_and_unkeyed_blocks_moves_the_gain_smoothly() {
+    let rate = 48_000.0f64;
+    let config = base();
+    let take = |ms: f32| 1.0 - (-1.0 / (ms as f64 * rate / 1000.0)).exp();
+    let slope = 1.0 - 1.0 / config.ratio as f64;
+    // 0 dBFS, the loudest level used here, is 20 dB over the threshold.
+    let largest_over = 20.0;
+    // The slack covers the gain arithmetic, not a jump in state.
+    let slack = 1e-3;
+    let attack_step = slope * largest_over * take(config.attack_ms) + slack;
+    let release_step = slope * largest_over * take(config.release_ms) + slack;
+
+    let sizes = [100usize, 37, 480, 64, 1000, 7, 513];
+    for (main_level, key_level) in [(0.5f32, 1.0f32), (1.0, 0.5)] {
+        let mut c = make(48_000, 1, config);
+        let key = vec![key_level; 1000];
+        let (mut previous, mut frame, mut keyed) = (0.0f64, 0usize, false);
+        for &size in sizes.iter().cycle().take(70) {
+            let mut x = vec![main_level; size];
+            if keyed {
+                c.process_with_sidechain(&mut [&mut x[..]], &[&key[..size]])
+                    .unwrap();
+            } else {
+                c.process(&mut [&mut x[..]]).unwrap();
+            }
+            for &y in &x {
+                let gr = -db(y as f64 / main_level as f64);
+                let step = gr - previous;
+                assert!(
+                    step <= attack_step && -step <= release_step,
+                    "main {main_level}, key {key_level}: step of {step} dB at frame {frame}"
+                );
+                previous = gr;
+                frame += 1;
+            }
+            keyed = !keyed;
+        }
+    }
+}
+
 // ---------- platforms and speed ----------
 
 /// Record the value once with portable maths on, then run this test on every
@@ -816,12 +1101,11 @@ fn sidechain_replaces_the_main_signal_as_control() {
 #[test]
 fn output_is_identical_on_every_platform() {
     const EXPECTED: u64 = 0x96d9_b6d3_420e_2321;
-    let config = CompressorConfig {
-        knee_db: 12.0,
-        output_gain_db: 5.0,
-        mix_percent: 80.0,
-        ..base()
-    };
+    let config = with(|s| {
+        s.knee_db = 12.0;
+        s.output_gain_db = 5.0;
+        s.mix_percent = 80.0;
+    });
     let mut c = make(44_100, 1, config);
     let mut y = mono(&mut c, noise(20_000, 15, 1.0));
     c.set_threshold_db(-35.0);
@@ -832,6 +1116,142 @@ fn output_is_identical_on_every_platform() {
         (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3)
     });
     assert_eq!(hash, EXPECTED, "got {hash:#018x}");
+}
+
+/// Outputs of the previous release (0.1.0), recorded with portable maths
+/// before key gain was added. The inputs, settings, channel counts and
+/// blocks here must not change.
+#[cfg(feature = "portable-math")]
+mod previous_release {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const F: usize = 48_000;
+    const PEAKS: [f32; 4] = [0.05, 1.0, 0.3, 0.8];
+
+    /// FNV-1a style hash over the sample bits, channel after channel.
+    fn hash(channels: &[Vec<f32>]) -> u64 {
+        channels.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+            (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    fn gentle() -> CompressorConfig {
+        let mut s = CompressorConfig::new();
+        s.threshold_db = -20.0;
+        s.ratio = 4.0;
+        s.knee_db = 6.0;
+        s.attack_ms = 5.0;
+        s.release_ms = 80.0;
+        s.hold_ms = 10.0;
+        s.output_gain_db = 0.0;
+        s.mix_percent = 100.0;
+        s.key_gain_db = 0.0;
+        s
+    }
+
+    fn heavy() -> CompressorConfig {
+        let mut s = CompressorConfig::new();
+        s.threshold_db = -35.0;
+        s.ratio = 12.0;
+        s.knee_db = 0.0;
+        s.attack_ms = 0.5;
+        s.release_ms = 200.0;
+        s.hold_ms = 0.0;
+        s.output_gain_db = 6.0;
+        s.mix_percent = 60.0;
+        s.key_gain_db = 0.0;
+        s
+    }
+
+    /// Runs `main` (and `key`, when given) in blocks of `block` frames.
+    fn run(
+        config: CompressorConfig,
+        mut main: Vec<Vec<f32>>,
+        key: Option<Vec<Vec<f32>>>,
+        block: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut c = Compressor::new(RATE, main.len(), config).unwrap();
+        let frames = main[0].len();
+        let mut at = 0;
+        while at < frames {
+            let end = (at + block).min(frames);
+            let mut chans: Vec<&mut [f32]> = main.iter_mut().map(|ch| &mut ch[at..end]).collect();
+            match &key {
+                None => c.process(&mut chans).unwrap(),
+                Some(k) => {
+                    let keys: Vec<&[f32]> = k.iter().map(|ch| &ch[at..end]).collect();
+                    c.process_with_sidechain(&mut chans, &keys).unwrap()
+                }
+            }
+            at = end;
+        }
+        main
+    }
+
+    fn check(name: &str, got: u64, want: u64) {
+        assert_eq!(got, want, "{name}: got {got:#018x}, want {want:#018x}");
+    }
+
+    #[test]
+    fn unkeyed_path_matches_the_previous_release() {
+        check(
+            "U1 unkeyed stereo gentle block128",
+            hash(&run(
+                gentle(),
+                vec![stepped(F, 21, 12_000, &PEAKS), stepped(F, 22, 12_000, &PEAKS)],
+                None,
+                128,
+            )),
+            0x67d9_ad99_40d8_65f7,
+        );
+        check(
+            "U2 unkeyed mono heavy block64",
+            hash(&run(heavy(), vec![stepped(F, 23, 6_000, &PEAKS)], None, 64)),
+            0xf16d_8a12_1990_08ce,
+        );
+    }
+
+    #[test]
+    fn keyed_path_at_zero_key_gain_matches_the_previous_release() {
+        check(
+            "K1 keyed stereo-main mono-key gentle block128",
+            hash(&run(
+                gentle(),
+                vec![noise(F, 31, 0.2), noise(F, 32, 0.2)],
+                Some(vec![stepped(F, 33, 4_000, &[0.0, 1.0, 0.1, 0.6])]),
+                128,
+            )),
+            0xc8c3_3e0e_9c50_89f0,
+        );
+        check(
+            "K2 keyed stereo-main 3ch-key heavy block512",
+            hash(&run(
+                heavy(),
+                vec![noise(F, 41, 0.5), noise(F, 42, 0.5)],
+                Some(vec![
+                    stepped(F, 43, 3_000, &[0.0, 0.9]),
+                    stepped(F, 44, 5_000, &[0.4, 0.0]),
+                    stepped(F, 45, 7_000, &[0.1, 1.0]),
+                ]),
+                512,
+            )),
+            0x7815_c1c7_c655_58ff,
+        );
+        check(
+            "K3 keyed mono-main stereo-key gentle block64",
+            hash(&run(
+                gentle(),
+                vec![noise(F, 51, 0.3)],
+                Some(vec![
+                    stepped(F, 52, 2_400, &[1.0, 0.0]),
+                    stepped(F, 53, 3_600, &[0.0, 0.7]),
+                ]),
+                64,
+            )),
+            0x617c_a9bb_67b4_3511,
+        );
+    }
 }
 
 /// The source length must be a multiple of 128.
@@ -856,10 +1276,7 @@ fn ns_per_frame(c: &mut Compressor, source: Vec<f32>) -> f64 {
 #[test]
 #[ignore = "timing: run alone, in release"]
 fn speed() {
-    let config = CompressorConfig {
-        output_gain_db: -6.0,
-        ..base()
-    };
+    let config = with(|s| s.output_gain_db = -6.0);
     let tone: Vec<f32> = (0..480_000)
         .map(|n| (std::f64::consts::TAU * n as f64 / 48.0).sin() as f32)
         .collect();
@@ -873,5 +1290,68 @@ fn speed() {
         let quiet = ns_per_frame(&mut make(48_000, 2, config), vec![v; 480_000]);
         println!("{name}: {quiet:.2} ns/frame");
         assert!(quiet < loud * 1.5, "{name} is slow");
+    }
+}
+
+/// Best time per frame over 20 passes, in blocks of `block` (at most 512)
+/// frames, for a mono or stereo compressor. Keyed runs use a key with as
+/// many channels as the main signal.
+fn ns_per_frame_in_blocks(c: &mut Compressor, source: &[f32], block: usize, keyed: bool) -> f64 {
+    assert!(block <= 512);
+    let (mut l, mut r) = ([0.0f32; 512], [0.0f32; 512]);
+    let stereo = c.channels() == 2;
+    let frames = source.len() / block * block;
+    let mut best = f64::MAX;
+    for _ in 0..20 {
+        let start = Instant::now();
+        for chunk in source.chunks_exact(block) {
+            l[..block].copy_from_slice(chunk);
+            r[..block].copy_from_slice(chunk);
+            let key = [chunk, chunk];
+            let done = match (stereo, keyed) {
+                (false, false) => c.process(&mut [&mut l[..block]]),
+                (false, true) => c.process_with_sidechain(&mut [&mut l[..block]], &key[..1]),
+                (true, false) => c.process(&mut [&mut l[..block], &mut r[..block]]),
+                (true, true) => {
+                    c.process_with_sidechain(&mut [&mut l[..block], &mut r[..block]], &key)
+                }
+            };
+            done.unwrap();
+            black_box(&l);
+            black_box(&r);
+        }
+        best = best.min(start.elapsed().as_nanos() as f64 / frames as f64);
+    }
+    best
+}
+
+/// `cargo test --release --test compressor speed -- --ignored --nocapture`
+///
+/// The keyed path, with a nonzero key gain so its multiply runs, costs at
+/// most 1.2 times the unkeyed path per frame. The unkeyed lines printed here
+/// are the ones to compare with the previous release.
+#[test]
+#[ignore = "timing: run alone, in release"]
+fn keyed_speed() {
+    let config = with(|s| s.output_gain_db = -6.0);
+    let source = noise(491_520, 18, 1.0);
+    for channels in [1usize, 2] {
+        for block in [64usize, 128, 512] {
+            let unkeyed =
+                ns_per_frame_in_blocks(&mut make(48_000, channels, config), &source, block, false);
+            let keyed = ns_per_frame_in_blocks(
+                &mut make(48_000, channels, edit(config, |s| s.key_gain_db = 6.0)),
+                &source,
+                block,
+                true,
+            );
+            println!(
+                "{channels} ch, block {block}: unkeyed {unkeyed:.2} ns/frame, keyed {keyed:.2} ns/frame"
+            );
+            assert!(
+                keyed <= unkeyed * 1.2,
+                "{channels} ch, block {block}: keyed {keyed:.2} against unkeyed {unkeyed:.2}"
+            );
+        }
     }
 }
