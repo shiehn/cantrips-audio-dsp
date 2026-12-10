@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- A detector option for the compressor, chosen with
+  `CompressorConfig::detector`, `Compressor::set_detector` and
+  `Compressor::detector`, and the new `DetectorMode` enum
+  (`#[non_exhaustive]`):
+  - `DetectorMode::Standard`, each curve's own detector as in earlier
+    releases, and the default;
+  - `DetectorMode::ThresholdGated`, a one-pole pre-stage `p` followed by a
+    one-pole follower `e`. The follower uses the attack coefficient while
+    `p` is above the threshold and the release coefficient otherwise,
+    whether `e` is rising or falling. Its attack and release settings are
+    the times to 99 % of a step: the coefficient is
+    `1 - 10^(-2 / frames)`. `e` drives either curve unchanged. Hold has no
+    effect in this mode.
+- The pre-stage coefficient: `CompressorConfig::pre_coefficient`,
+  `Compressor::set_pre_coefficient` and `Compressor::pre_coefficient`, a
+  per-frame coefficient (not scaled by the sample rate), 1e-6 to 1, default
+  0.1. 1 removes the pre-stage. Out-of-range values clamp; NaN keeps the
+  current value (the default in a config). Read only by the threshold-gated
+  detector.
+
+### Changed
+
+- Switching the detector while playing moves the gain reduction from its
+  current value to the new one at the attack rate as it grows and the
+  release rate as it shrinks, as a change of curve does.
+
+Output with the standard detector is bit-identical to 0.3.1 at every
+setting, in both curves, keyed and unkeyed.
+
 ## 0.3.1
 
 ### Changed

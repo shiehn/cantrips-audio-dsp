@@ -1,5 +1,5 @@
 //! A feed-forward compressor with a soft knee, hold and side-chain, and a
-//! choice of two gain curves.
+//! choice of two gain curves and two detectors.
 //!
 //! The default curve, [`CurveMode::Decibel`], and its smoothing in decibels
 //! follow D. Giannoulis, M. Massberg and J. D. Reiss, "Digital Dynamic Range
@@ -19,6 +19,13 @@
 //! excess over the threshold in linear terms and reads a rectified-average
 //! detector instead of the peak; see [`CurveMode`]. Threshold, attack,
 //! release, hold, output gain, mix and the key work the same way in both.
+//!
+//! Either curve can instead read a threshold-gated detector, chosen with
+//! [`DetectorMode::ThresholdGated`]: a one-pole pre-stage, then a one-pole
+//! follower whose attack or release is chosen by whether the pre-stage is
+//! above the threshold. Its attack and release are 99 % times and it has no
+//! hold; see [`DetectorMode`]. The default, [`DetectorMode::Standard`], is
+//! each curve's own detector, bit-identical to 0.3.1.
 //!
 //! The audio path uses only basic arithmetic. Its logarithm is the inverse
 //! hyperbolic tangent series and its exponential is the Taylor series, both
@@ -41,6 +48,9 @@ const OUTPUT_GAIN_DB: (f32, f32) = (-24.0, 24.0);
 const MIX_PERCENT: (f32, f32) = (0.0, 100.0);
 const KEY_GAIN_DB: (f32, f32) = (-24.0, 24.0);
 const KEPT_FRACTION: (f32, f32) = (0.0, 1.0);
+/// The pre-stage coefficient of the threshold-gated detector. It must be
+/// above 0, so the smallest value kept is 1e-6.
+const PRE_COEFFICIENT: (f32, f32) = (1e-6, 1.0);
 
 /// Frames handled per pass. This has no effect on the output.
 const CHUNK: usize = 64;
@@ -63,7 +73,8 @@ const MOTION_BAND: f64 = 0.125;
 /// A rise or fall is over once the trend is within this share of the level
 /// and the level is within the same share of the mean.
 const SETTLED_BAND: f64 = MOTION_BAND / 8.0;
-/// Smaller trends and means count as 0, so they never become subnormal.
+/// Smaller trends and means count as 0, so they never become subnormal. The
+/// threshold-gated detector uses the same bound for its two levels.
 const TINY: f64 = 1e-30;
 /// Release settings below this many ms are short for the rectified average.
 /// Under them, while a rise may be starting, it moves at the slower of the
@@ -115,6 +126,9 @@ pub enum CurveMode {
     /// A ratio in decibels with a soft knee, read from the held sample peak.
     /// The default, and the only curve before 0.3.0. Its output is
     /// bit-identical to 0.2.0.
+    ///
+    /// With [`DetectorMode::ThresholdGated`], the knee and ratio read that
+    /// detector's level instead, with no hold and no smoothing in decibels.
     #[default]
     Decibel,
     /// Keeps a fraction of the excess over the threshold, in linear terms,
@@ -126,6 +140,10 @@ pub enum CurveMode {
     /// (see [`CompressorConfig::kept_fraction`]). In decibels this is a
     /// ratio of about `1 / k` just above the threshold, tending to 1:1 far
     /// above it. The ratio and knee settings are not used.
+    ///
+    /// The rest of this section describes the curve's own detector, used
+    /// with [`DetectorMode::Standard`]. With
+    /// [`DetectorMode::ThresholdGated`], `d` is that detector's level.
     ///
     /// The detector reads the frame's level (the largest magnitude across
     /// the channels it reads, as with the default curve). It also keeps the
@@ -174,6 +192,57 @@ pub enum CurveMode {
     LinearExcess,
 }
 
+/// Which detector a [`Compressor`] uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DetectorMode {
+    /// Each curve's own detector: the held sample peak smoothed in decibels
+    /// for [`CurveMode::Decibel`], the rectified average for
+    /// [`CurveMode::LinearExcess`]. The default, and the only detector
+    /// before 0.4.0. Its output is bit-identical to 0.3.1.
+    #[default]
+    Standard,
+    /// A threshold-gated detector, the same for both curves.
+    ///
+    /// Each frame, with `a` the frame's level (the largest magnitude across
+    /// the channels it reads, after key gain, at most +40 dBFS, as for the
+    /// standard detector), `T` the threshold as a linear amplitude and `k`
+    /// the pre coefficient ([`CompressorConfig::pre_coefficient`]):
+    ///
+    /// ```text
+    /// p = p + k * (a - p)
+    /// c = c_attack if p > T else c_release
+    /// e = e + c * (p - e)
+    /// ```
+    ///
+    /// `k` is a per-frame coefficient, not scaled by the sample rate; 1
+    /// removes the pre-stage. For an attack or release setting of `n`
+    /// frames, the coefficient is `1 - 10^(-2 / n)`, so the setting is the
+    /// time for `e` to cover 99 % of a step (not 63.2 % as with the standard
+    /// detector). Attack and release settings are used as given down to
+    /// their floors of 0.05 and 0.5 ms.
+    ///
+    /// Which coefficient is used depends on whether `p` is above the
+    /// threshold, not on whether `e` is rising or falling: a fall that stays
+    /// above the threshold moves at the attack rate, and one that goes below
+    /// it moves at the release rate once `p` is below. The threshold in the
+    /// gate is the one the curve uses, including its 20 ms ramp after a
+    /// change.
+    ///
+    /// `e` drives the chosen curve. Under [`CurveMode::LinearExcess`] it is
+    /// the detector level `d`. Under [`CurveMode::Decibel`] it is the level
+    /// read by the knee and ratio, and the gain follows it with no further
+    /// smoothing. The hold setting has no effect.
+    ///
+    /// `p` and `e` start at 0 after [`Compressor::new`] and
+    /// [`Compressor::reset`], and values below 1e-30 become 0. Changes of
+    /// attack, release and `k` apply from the next frame without changing
+    /// `p` or `e`. Switching to this detector while playing starts `p` and
+    /// `e` from an estimate of the mean magnitude taken from the standard
+    /// detector.
+    ThresholdGated,
+}
+
 /// Settings for a [`Compressor`].
 ///
 /// Start from [`CompressorConfig::new`] (or [`Default::default`], which is
@@ -193,9 +262,12 @@ pub struct CompressorConfig {
     /// [`CurveMode::LinearExcess`].
     pub knee_db: f32,
     /// Attack time, 0.05 to 200 ms. Default 10. Under
-    /// [`CurveMode::LinearExcess`], settings below 0.1 ms act as 0.1 ms.
+    /// [`CurveMode::LinearExcess`] with the standard detector, settings
+    /// below 0.1 ms act as 0.1 ms. Under [`DetectorMode::ThresholdGated`]
+    /// it is a 99 % time.
     pub attack_ms: f32,
-    /// Release time, 0.5 to 2000 ms. Default 100.
+    /// Release time, 0.5 to 2000 ms. Default 100. Under
+    /// [`DetectorMode::ThresholdGated`] it is a 99 % time.
     pub release_ms: f32,
     /// How long a peak is held before release starts, 0 to 50 ms. Default 10.
     ///
@@ -203,7 +275,7 @@ pub struct CompressorConfig {
     /// covers tones from 50 Hz up, and 25 ms covers tones from 20 Hz up. It
     /// can last up to an eighth longer than set, plus 9 frames. Under
     /// [`CurveMode::LinearExcess`] it delays the release after a fall; see
-    /// there.
+    /// there. It has no effect with [`DetectorMode::ThresholdGated`].
     pub hold_ms: f32,
     /// Gain applied to the whole output, -24 to 24 dB. Default 0.
     pub output_gain_db: f32,
@@ -221,6 +293,14 @@ pub struct CompressorConfig {
     /// limiter) to 1 (all: no compression). Default 0.5. Read only by
     /// [`CurveMode::LinearExcess`].
     pub kept_fraction: f32,
+    /// The detector. Default [`DetectorMode::Standard`].
+    pub detector: DetectorMode,
+    /// The per-frame coefficient of the threshold-gated detector's
+    /// pre-stage, above 0 and up to 1. Default 0.1. 1 removes the
+    /// pre-stage. It is not scaled by the sample rate. Values below 1e-6,
+    /// including 0 and negative values, become 1e-6. Read only by
+    /// [`DetectorMode::ThresholdGated`].
+    pub pre_coefficient: f32,
 }
 
 impl Default for CompressorConfig {
@@ -244,6 +324,8 @@ impl CompressorConfig {
             key_gain_db: 0.0,
             curve: CurveMode::Decibel,
             kept_fraction: 0.5,
+            detector: DetectorMode::Standard,
+            pre_coefficient: 0.1,
         }
     }
 
@@ -261,6 +343,8 @@ impl CompressorConfig {
             key_gain_db: in_range(self.key_gain_db, KEY_GAIN_DB, d.key_gain_db),
             curve: self.curve,
             kept_fraction: in_range(self.kept_fraction, KEPT_FRACTION, d.kept_fraction),
+            detector: self.detector,
+            pre_coefficient: in_range(self.pre_coefficient, PRE_COEFFICIENT, d.pre_coefficient),
         }
     }
 }
@@ -294,12 +378,12 @@ impl std::error::Error for CompressorError {}
 ///
 /// Processing, setters and [`reset`](Self::reset) do not allocate. Changes to
 /// threshold, ratio, knee, key gain, output gain and mix ramp over 20 ms.
-/// Changes to attack, release and hold apply at once without moving the
-/// current gain. A change of curve, or of the kept fraction under
-/// [`CurveMode::LinearExcess`], moves the gain reduction from its current
-/// value to the new one at the attack rate as it grows and the release rate
-/// as it shrinks. Before the first frame after `new` or `reset`, every change
-/// applies at once.
+/// Changes to attack, release, hold and the pre coefficient apply at once
+/// without moving the current gain. A change of curve, of detector, or of
+/// the kept fraction under [`CurveMode::LinearExcess`], moves the gain
+/// reduction from its current value to the new one at the attack rate as it
+/// grows and the release rate as it shrinks. Before the first frame after
+/// `new` or `reset`, every change applies at once.
 #[derive(Clone, Debug)]
 pub struct Compressor {
     config: CompressorConfig,
@@ -332,6 +416,9 @@ pub struct Compressor {
     detector: RectifiedAverage,
     /// The move of the gain reduction after a change of curve.
     handover: Handover,
+
+    /// The threshold-gated detector.
+    gated: GatedDetector,
 }
 
 impl Compressor {
@@ -371,6 +458,7 @@ impl Compressor {
             linear: LinearCurve::default(),
             detector: RectifiedAverage::default(),
             handover: Handover::default(),
+            gated: GatedDetector::default(),
         };
         compressor.update_times();
         compressor.reset();
@@ -432,6 +520,7 @@ impl Compressor {
         self.hold.clear();
         self.smoothed = 0.0;
         self.detector.clear();
+        self.gated.clear();
         self.handover = Handover::default();
         self.started = false;
         self.update_targets();
@@ -458,19 +547,23 @@ impl Compressor {
     }
 
     /// Sets the attack time, 0.05 to 200 ms. NaN is ignored. Under
-    /// [`CurveMode::LinearExcess`], settings below 0.1 ms act as 0.1 ms.
+    /// [`CurveMode::LinearExcess`] with the standard detector, settings
+    /// below 0.1 ms act as 0.1 ms. Under [`DetectorMode::ThresholdGated`]
+    /// it is a 99 % time.
     pub fn set_attack_ms(&mut self, ms: f32) {
         self.config.attack_ms = in_range(ms, ATTACK_MS, self.config.attack_ms);
         self.update_times();
     }
 
-    /// Sets the release time, 0.5 to 2000 ms. NaN is ignored.
+    /// Sets the release time, 0.5 to 2000 ms. NaN is ignored. Under
+    /// [`DetectorMode::ThresholdGated`] it is a 99 % time.
     pub fn set_release_ms(&mut self, ms: f32) {
         self.config.release_ms = in_range(ms, RELEASE_MS, self.config.release_ms);
         self.update_times();
     }
 
-    /// Sets the hold time, 0 to 50 ms. NaN is ignored.
+    /// Sets the hold time, 0 to 50 ms. NaN is ignored. It has no effect
+    /// with [`DetectorMode::ThresholdGated`].
     pub fn set_hold_ms(&mut self, ms: f32) {
         self.config.hold_ms = in_range(ms, HOLD_MS, self.config.hold_ms);
         self.update_times();
@@ -502,8 +595,10 @@ impl Compressor {
     ///
     /// While audio is playing, the gain reduction moves from its current
     /// value to the new curve's at the attack rate as it grows and the
-    /// release rate as it shrinks, so the switch does not click. The new
-    /// detector starts from an estimate taken from the old one.
+    /// release rate as it shrinks, so the switch does not click. With the
+    /// standard detector, the new curve's detector starts from an estimate
+    /// taken from the old one. With [`DetectorMode::ThresholdGated`], the
+    /// detector keeps its state and only the curve changes.
     pub fn set_curve(&mut self, curve: CurveMode) {
         if curve == self.config.curve {
             return;
@@ -511,9 +606,11 @@ impl Compressor {
         let applied = self.reduction_db();
         self.config.curve = curve;
         if self.started {
-            match curve {
-                CurveMode::Decibel => self.seed_smoothed(),
-                CurveMode::LinearExcess => self.seed_detector(),
+            if self.config.detector == DetectorMode::Standard {
+                match curve {
+                    CurveMode::Decibel => self.seed_smoothed(),
+                    CurveMode::LinearExcess => self.seed_detector(),
+                }
             }
             self.start_handover(applied);
         }
@@ -536,6 +633,49 @@ impl Compressor {
         if self.started && self.config.curve == CurveMode::LinearExcess {
             self.start_handover(applied);
         }
+    }
+
+    /// Chooses the detector.
+    ///
+    /// While audio is playing, the new detector starts from an estimate
+    /// taken from the old one, and the gain reduction moves from its current
+    /// value to the new detector's at the attack rate as it grows and the
+    /// release rate as it shrinks, so the switch does not click.
+    pub fn set_detector(&mut self, detector: DetectorMode) {
+        if detector == self.config.detector {
+            return;
+        }
+        let applied = self.reduction_db();
+        self.config.detector = detector;
+        if self.started {
+            match detector {
+                DetectorMode::ThresholdGated => {
+                    let level = match self.config.curve {
+                        CurveMode::Decibel => self.mean_from_smoothed(),
+                        CurveMode::LinearExcess => self.detector.level,
+                    };
+                    self.gated.seed(level);
+                }
+                DetectorMode::Standard => {
+                    let level = self.gated.level;
+                    match self.config.curve {
+                        CurveMode::Decibel => self.seed_smoothed_from(level),
+                        CurveMode::LinearExcess => self.detector.seed(level),
+                    }
+                }
+            }
+            self.start_handover(applied);
+        }
+    }
+
+    /// Sets the per-frame pre-stage coefficient of the threshold-gated
+    /// detector, above 0 and up to 1. Values below 1e-6 become 1e-6. NaN is
+    /// ignored. Read only by [`DetectorMode::ThresholdGated`]. It applies
+    /// from the next frame without changing the detector state.
+    pub fn set_pre_coefficient(&mut self, coefficient: f32) {
+        self.config.pre_coefficient =
+            in_range(coefficient, PRE_COEFFICIENT, self.config.pre_coefficient);
+        self.update_gated_times();
     }
 
     /// The threshold setting in dBFS.
@@ -593,6 +733,16 @@ impl Compressor {
         self.config.kept_fraction
     }
 
+    /// The detector setting.
+    pub fn detector(&self) -> DetectorMode {
+        self.config.detector
+    }
+
+    /// The pre-stage coefficient setting.
+    pub fn pre_coefficient(&self) -> f32 {
+        self.config.pre_coefficient
+    }
+
     /// Gain reduction at the last processed frame, in dB, before mix and
     /// output gain. It is 0 or positive.
     pub fn gain_reduction_db(&self) -> f32 {
@@ -648,12 +798,18 @@ impl Compressor {
                     }
                 }
             }
-            match self.config.curve {
-                CurveMode::Decibel if !self.handover.active => {
-                    self.peaks_to_gains(&mut work[..end - start]);
+            if self.config.detector == DetectorMode::ThresholdGated {
+                self.gated_to_gains(&mut work[..end - start]);
+            } else {
+                match self.config.curve {
+                    CurveMode::Decibel if !self.handover.active => {
+                        self.peaks_to_gains(&mut work[..end - start]);
+                    }
+                    CurveMode::Decibel => {
+                        self.peaks_to_gains_handing_over(&mut work[..end - start]);
+                    }
+                    CurveMode::LinearExcess => self.levels_to_gains(&mut work[..end - start]),
                 }
-                CurveMode::Decibel => self.peaks_to_gains_handing_over(&mut work[..end - start]),
-                CurveMode::LinearExcess => self.levels_to_gains(&mut work[..end - start]),
             }
             for channel in channels.iter_mut() {
                 apply_gains(&mut channel[start..end], &work);
@@ -669,9 +825,10 @@ impl Compressor {
     /// At a steady 0 dB the peaks are left untouched. While the key gain
     /// ramps, a copy of its ramp is stepped here frame by frame; the ramp
     /// itself moves on by the same frames, with the others, in
-    /// [`peaks_to_gains`](Self::peaks_to_gains), which then takes its
-    /// frame-by-frame branch because `ramp_left` is not 0. Peaks may become
-    /// infinite here; the level is limited to +40 dBFS afterwards.
+    /// [`peaks_to_gains`](Self::peaks_to_gains) (or the other per-frame
+    /// paths), which then takes its frame-by-frame branch because
+    /// `ramp_left` is not 0. Peaks may become infinite here; the level is
+    /// limited to +40 dBFS afterwards.
     fn apply_key_gain(&self, peaks: &mut [f32]) {
         if self.key_gain.left == 0 {
             let scale = db_to_scale(self.key_gain.current);
@@ -776,6 +933,36 @@ impl Compressor {
         }
     }
 
+    /// Replaces the level of each frame with its gain, read through the
+    /// threshold-gated detector, on the current curve. One frame at a time,
+    /// so the output does not depend on where a chunk starts.
+    fn gated_to_gains(&mut self, work: &mut [f32]) {
+        let decibel = self.config.curve == CurveMode::Decibel;
+        for value in work.iter_mut() {
+            if self.ramp_left > 0 {
+                self.advance_ramps();
+            }
+            let level = self.gated.next(*value, self.linear.threshold) as f32;
+            *value = if self.handover.active {
+                let reduction = self.hand_over(self.gated_reduction_db(level));
+                self.curve.mixed(db_to_scale(-reduction))
+            } else if decibel {
+                self.curve.gain(self.curve.overshoot_db(level))
+            } else {
+                self.linear.gain(level)
+            };
+        }
+    }
+
+    /// The current curve's gain reduction in dB for a level of the
+    /// threshold-gated detector.
+    fn gated_reduction_db(&self, level: f32) -> f64 {
+        match self.config.curve {
+            CurveMode::Decibel => self.slope.current * f64::from(self.curve.overshoot_db(level)),
+            CurveMode::LinearExcess => self.linear.reduction_db(level),
+        }
+    }
+
     /// One frame of the move to the current curve's gain reduction,
     /// `target` in dB. Returns the reduction to apply.
     ///
@@ -808,16 +995,19 @@ impl Compressor {
         if self.handover.active {
             return self.handover.applied;
         }
+        if self.config.detector == DetectorMode::ThresholdGated {
+            return self.gated_reduction_db(self.gated.level as f32);
+        }
         match self.config.curve {
             CurveMode::Decibel => self.slope.current * self.smoothed,
             CurveMode::LinearExcess => self.linear.reduction_db(self.detector.level as f32),
         }
     }
 
-    /// Starts the rectified average from the peak level implied by the
-    /// smoothed overshoot, taken as a sine's peak.
-    fn seed_detector(&mut self) {
-        let level = if self.smoothed > 0.0 {
+    /// The mean magnitude implied by the smoothed overshoot, taken as a
+    /// sine's peak.
+    fn mean_from_smoothed(&self) -> f64 {
+        if self.smoothed > 0.0 {
             let peak = smaller(
                 db_to_scale(self.threshold.current + self.smoothed),
                 MAX_PEAK,
@@ -825,7 +1015,13 @@ impl Compressor {
             f64::from(peak) * FRAC_2_PI
         } else {
             0.0
-        };
+        }
+    }
+
+    /// Starts the rectified average from the peak level implied by the
+    /// smoothed overshoot, taken as a sine's peak.
+    fn seed_detector(&mut self) {
+        let level = self.mean_from_smoothed();
         self.detector.seed(level);
     }
 
@@ -833,7 +1029,13 @@ impl Compressor {
     /// sine's mean magnitude. The peak hold, unused by the other curve, is
     /// cleared.
     fn seed_smoothed(&mut self) {
-        let peak = smaller((self.detector.level * FRAC_PI_2) as f32, MAX_PEAK);
+        self.seed_smoothed_from(self.detector.level);
+    }
+
+    /// Starts the smoothed overshoot from `level`, taken as a sine's mean
+    /// magnitude, and clears the peak hold.
+    fn seed_smoothed_from(&mut self, level: f64) {
+        let peak = smaller((level * FRAC_PI_2) as f32, MAX_PEAK);
         self.smoothed = f64::from(self.curve.overshoot_db(peak));
         self.hold.clear();
     }
@@ -919,6 +1121,22 @@ impl Compressor {
             OnePole::new(FOLLOW_MS * frames_per_ms),
             whole_frames_up(hold),
             self.config.release_ms < WATCH_MS,
+        );
+        self.update_gated_times();
+    }
+
+    /// Sets the coefficients of the threshold-gated detector. Its state is
+    /// kept.
+    fn update_gated_times(&mut self) {
+        let frames_per_ms = f64::from(self.sample_rate) / 1000.0;
+        let k = f64::from(self.config.pre_coefficient);
+        self.gated.set_times(
+            OnePole {
+                keep: 1.0 - k,
+                take: k,
+            },
+            OnePole::reaching_99(f64::from(self.config.attack_ms) * frames_per_ms),
+            OnePole::reaching_99(f64::from(self.config.release_ms) * frames_per_ms),
         );
     }
 }
@@ -1180,6 +1398,59 @@ impl RectifiedAverage {
     }
 }
 
+/// The threshold-gated detector: a one-pole pre-stage, then a one-pole
+/// follower at the attack coefficient while the pre-stage is above the
+/// threshold and the release coefficient otherwise.
+#[derive(Clone, Copy, Debug, Default)]
+struct GatedDetector {
+    /// The pre-stage level, `p`.
+    pre: f64,
+    /// The level the curve reads, `e`.
+    level: f64,
+    /// The pre-stage coefficient, per frame.
+    pre_pole: OnePole,
+    attack: OnePole,
+    release: OnePole,
+}
+
+impl GatedDetector {
+    fn clear(&mut self) {
+        self.pre = 0.0;
+        self.level = 0.0;
+    }
+
+    fn seed(&mut self, level: f64) {
+        self.pre = level;
+        self.level = level;
+    }
+
+    fn set_times(&mut self, pre_pole: OnePole, attack: OnePole, release: OnePole) {
+        self.pre_pole = pre_pole;
+        self.attack = attack;
+        self.release = release;
+    }
+
+    /// Takes the frame level and the threshold as a linear amplitude, and
+    /// returns the detector level. Levels below `TINY` become 0, so they
+    /// never become subnormal.
+    #[inline(always)]
+    fn next(&mut self, level: f32, threshold: f32) -> f64 {
+        let input = f64::from(smaller(level, MAX_PEAK));
+        let pre = self.pre * self.pre_pole.keep + input * self.pre_pole.take;
+        let pre = if pre < TINY { 0.0 } else { pre };
+        self.pre = pre;
+        let pole = if pre > f64::from(threshold) {
+            self.attack
+        } else {
+            self.release
+        };
+        let next = self.level * pole.keep + pre * pole.take;
+        let next = if next < TINY { 0.0 } else { next };
+        self.level = next;
+        next
+    }
+}
+
 /// The gain reduction while it moves over to a new curve.
 #[derive(Clone, Copy, Debug, Default)]
 struct Handover {
@@ -1202,6 +1473,15 @@ impl OnePole {
     /// Covers 63.2 % of a step in `frames` frames.
     fn new(frames: f64) -> Self {
         let keep = math::exp10(-LOG10_E / frames);
+        Self {
+            keep,
+            take: 1.0 - keep,
+        }
+    }
+
+    /// Covers 99 % of a step in `frames` frames.
+    fn reaching_99(frames: f64) -> Self {
+        let keep = math::exp10(-2.0 / frames);
         Self {
             keep,
             take: 1.0 - keep,
