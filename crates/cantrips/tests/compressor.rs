@@ -566,11 +566,11 @@ fn settings_are_brought_into_range() {
         ),
         (Compressor::set_ratio, Compressor::ratio, 1.0, 20.0),
         (Compressor::set_knee_db, Compressor::knee_db, 0.0, 24.0),
-        (Compressor::set_attack_ms, Compressor::attack_ms, 0.1, 200.0),
+        (Compressor::set_attack_ms, Compressor::attack_ms, 0.05, 200.0),
         (
             Compressor::set_release_ms,
             Compressor::release_ms,
-            10.0,
+            0.5,
             2000.0,
         ),
         (Compressor::set_hold_ms, Compressor::hold_ms, 0.0, 50.0),
@@ -1748,6 +1748,668 @@ fn linear_excess_calls_do_not_allocate() {
     assert_eq!(before, after);
 }
 
+// ---------- the shorter attack and release floors ----------
+
+const RATES: [u32; 5] = [8_000, 44_100, 48_000, 96_000, 192_000];
+/// The attack settings of the short-time table, in ms.
+const SHORT_ATTACKS: [f32; 4] = [0.05, 0.1, 0.3, 1.0];
+/// The release settings of the short-time table, in ms.
+const SHORT_RELEASES: [f32; 5] = [0.5, 1.0, 2.0, 5.0, 10.0];
+
+/// A time setting in frames at `rate`.
+fn frames_of(ms: f32, rate: u32) -> f64 {
+    ms as f64 * rate as f64 / 1000.0
+}
+
+/// Within 10 % of `want` frames, or within one frame where 10 % is less.
+fn near_frames(got: f64, want: f64) -> bool {
+    (got - want).abs() <= (0.1 * want).max(1.0)
+}
+
+#[test]
+fn attack_and_release_have_the_new_floors() {
+    let d = CompressorConfig::new();
+    for curve in [CurveMode::Decibel, CurveMode::LinearExcess] {
+        for (given, kept) in [
+            ((0.05f32, 0.5f32), (0.05f32, 0.5f32)),
+            ((0.0499, 0.499), (0.05, 0.5)),
+            ((0.0, 0.0), (0.05, 0.5)),
+            ((-5.0, -5.0), (0.05, 0.5)),
+            ((f32::NEG_INFINITY, f32::NEG_INFINITY), (0.05, 0.5)),
+            ((0.07, 0.75), (0.07, 0.75)),
+            ((0.1, 10.0), (0.1, 10.0)),
+            ((1e9, f32::INFINITY), (200.0, 2000.0)),
+            ((f32::NAN, f32::NAN), (d.attack_ms, d.release_ms)),
+        ] {
+            let c = make(
+                48_000,
+                1,
+                with(|s| {
+                    s.curve = curve;
+                    s.attack_ms = given.0;
+                    s.release_ms = given.1;
+                }),
+            );
+            assert_eq!(
+                (c.attack_ms(), c.release_ms()),
+                kept,
+                "{curve:?}, given {given:?}"
+            );
+        }
+
+        let mut c = make(48_000, 1, with(|s| s.curve = curve));
+        c.set_attack_ms(0.06);
+        assert_eq!(c.attack_ms(), 0.06);
+        c.set_attack_ms(f32::NAN);
+        assert_eq!(c.attack_ms(), 0.06);
+        for v in [0.0499, 0.0, -1e9, f32::NEG_INFINITY] {
+            c.set_attack_ms(v);
+            assert_eq!(c.attack_ms(), 0.05, "{curve:?}: attack {v}");
+        }
+        c.set_attack_ms(f32::NAN);
+        assert_eq!(c.attack_ms(), 0.05);
+
+        c.set_release_ms(0.6);
+        assert_eq!(c.release_ms(), 0.6);
+        c.set_release_ms(f32::NAN);
+        assert_eq!(c.release_ms(), 0.6);
+        for v in [0.499, 0.0, -1e9, f32::NEG_INFINITY] {
+            c.set_release_ms(v);
+            assert_eq!(c.release_ms(), 0.5, "{curve:?}: release {v}");
+        }
+        c.set_release_ms(f32::NAN);
+        assert_eq!(c.release_ms(), 0.5);
+    }
+}
+
+/// The short times take effect, keyed and unkeyed, and the keyed path with
+/// the key equal to the main signal matches the unkeyed one bit for bit.
+#[test]
+fn short_times_apply_keyed_and_unkeyed() {
+    let x = stepped(24_000, 160, 1_500, &[0.05, 1.0, 0.3, 0.8]);
+    for curve in [CurveMode::Decibel, CurveMode::LinearExcess] {
+        let short = with(|s| {
+            s.curve = curve;
+            s.attack_ms = 0.05;
+            s.release_ms = 0.5;
+            s.hold_ms = 0.0;
+        });
+        let plain = mono(&mut make(48_000, 1, short), x.clone());
+        let keyed = keyed_mono(&mut make(48_000, 1, short), x.clone(), &x);
+        assert_eq!(bits(&keyed), bits(&plain), "{curve:?}");
+
+        let old_floors = edit(short, |s| {
+            s.attack_ms = 0.1;
+            s.release_ms = 10.0;
+        });
+        let old = mono(&mut make(48_000, 1, old_floors), x.clone());
+        assert_ne!(
+            bits(&old),
+            bits(&plain),
+            "{curve:?}: the short times had no effect"
+        );
+    }
+}
+
+#[test]
+fn decibel_short_attack_and_release_are_honoured_at_every_rate() {
+    for rate in RATES {
+        for ms in [0.05f32, 0.07] {
+            let mut c = make(rate, 1, with(|s| s.attack_ms = ms));
+            mono(&mut c, vec![0.01; 1000]);
+            let want = frames_of(ms, rate);
+            let out = mono(&mut c, vec![1.0; (want * 2.0) as usize + 10]);
+
+            let covered = |y: f32| -db(y as f64) / 15.0;
+            let i = out.iter().position(|&y| covered(y) >= 0.632).unwrap();
+            let tau = (i + 1) as f64 / -(1.0 - covered(out[i])).ln();
+            assert!(
+                near_frames(tau, want),
+                "{rate} Hz: attack {ms} ms is {want} frames, measured {tau}"
+            );
+        }
+        for ms in [0.5f32, 1.0, 2.0, 5.0] {
+            let mut c = make(rate, 1, with(|s| s.release_ms = ms));
+            mono(&mut c, vec![1.0; rate as usize / 10]);
+            let want = frames_of(ms, rate);
+            let frames = (rate as f64 * 0.03) as usize + (want * 3.0) as usize + 10;
+            let out = mono(&mut c, vec![0.01; frames]);
+
+            let gr = |y: f32| -db(y as f64 / 0.01f32 as f64);
+            let start = out.iter().position(|&y| gr(y) < 15.0 - 1e-4).unwrap();
+            let hold = rate as f64 * 0.010;
+            assert!(
+                start as f64 >= hold - 1.0 && start as f64 <= hold * 1.125 + 9.0,
+                "{rate} Hz: release {ms} ms: hold {start} frames"
+            );
+            let i = out.iter().position(|&y| gr(y) <= 15.0 * 0.368).unwrap();
+            let tau = (i - start + 1) as f64 / -(gr(out[i]) / 15.0).ln();
+            assert!(
+                near_frames(tau, want),
+                "{rate} Hz: release {ms} ms is {want} frames, measured {tau}"
+            );
+        }
+    }
+}
+
+/// With kept fraction 0 the gain above the threshold is `T / d`, so the
+/// output gives the detector level back. On a steady input the rectified
+/// average follows the short settings as a one-pole average.
+#[test]
+fn rectified_average_follows_short_times_on_a_steady_input() {
+    const T: f64 = 0.001; // -60 dBFS
+    let level = |y: f32, x: f32| T * x as f64 / y as f64;
+
+    for ms in [0.05f32, 0.1, 0.3] {
+        let config = linear(|s| {
+            s.threshold_db = -60.0;
+            s.kept_fraction = 0.0;
+            s.attack_ms = ms;
+            s.release_ms = 10.0;
+            s.hold_ms = 0.0;
+        });
+        let mut c = make(48_000, 1, config);
+        mono(&mut c, vec![0.01; 48_000]);
+        let out = mono(&mut c, vec![1.0; (48.0 * ms * 3.0) as usize + 10]);
+        let covered = |y: f32| (level(y, 1.0) - 0.01) / 0.99;
+        let i = out.iter().position(|&y| covered(y) >= 0.632).unwrap();
+        let tau = (i + 1) as f64 / -(1.0 - covered(out[i])).ln();
+        let want = frames_of(ms, 48_000);
+        assert!(
+            (tau / want - 1.0).abs() < 0.02,
+            "attack set {ms} ms ({want} frames), measured {tau} frames"
+        );
+    }
+
+    for ms in [0.5f32, 1.0, 2.0, 5.0] {
+        let config = linear(|s| {
+            s.threshold_db = -60.0;
+            s.kept_fraction = 0.0;
+            s.attack_ms = 1.0;
+            s.release_ms = ms;
+            s.hold_ms = 0.0;
+        });
+        let mut c = make(48_000, 1, config);
+        mono(&mut c, vec![1.0; 24_000]);
+        let out = mono(&mut c, vec![0.01; (48.0 * ms * 3.0) as usize + 10]);
+        let remaining = |y: f32| (level(y, 0.01) - 0.01) / 0.99;
+        let i = out.iter().position(|&y| remaining(y) <= 0.368).unwrap();
+        let tau = (i + 1) as f64 / -remaining(out[i]).ln();
+        let want = frames_of(ms, 48_000);
+        assert!(
+            (tau / want - 1.0).abs() < 0.02,
+            "release set {ms} ms ({want} frames), measured {tau} frames"
+        );
+    }
+}
+
+/// Processes a 1 kHz sine at `peak` one frame at a time from frame `from`,
+/// returning the input, the output and the metered reduction of each frame.
+fn sine_frames(
+    c: &mut Compressor,
+    from: usize,
+    frames: usize,
+    peak: f64,
+) -> (Vec<f32>, Vec<f32>, Vec<f64>) {
+    let mut input = Vec::with_capacity(frames);
+    let mut output = Vec::with_capacity(frames);
+    let mut meter = Vec::with_capacity(frames);
+    for n in from..from + frames {
+        let x = (peak * (std::f64::consts::TAU * n as f64 / 48.0).sin()) as f32;
+        let mut y = [x];
+        c.process(&mut [&mut y[..]]).unwrap();
+        input.push(x);
+        output.push(y[0]);
+        meter.push(c.gain_reduction_db() as f64);
+    }
+    (input, output, meter)
+}
+
+/// Frames from a step until `values` first reaches `target`, interpolated
+/// between frames. `values` holds one value per frame after the step (the
+/// first after one frame); `start` is the value at the step.
+fn frames_to(start: f64, values: &[f64], target: f64) -> f64 {
+    let rising = target > start;
+    let reached = |v: f64| if rising { v >= target } else { v <= target };
+    let i = values
+        .iter()
+        .position(|&v| reached(v))
+        .expect("the target is never reached");
+    let before = if i == 0 { start } else { values[i - 1] };
+    i as f64 + (target - before) / (values[i] - before)
+}
+
+/// The linear-excess step test: threshold -20 dB, kept fraction 0.75, no
+/// hold.
+fn step_config(attack_ms: f32, release_ms: f32) -> CompressorConfig {
+    linear(|s| {
+        s.threshold_db = -20.0;
+        s.kept_fraction = 0.75;
+        s.attack_ms = attack_ms;
+        s.release_ms = release_ms;
+        s.hold_ms = 0.0;
+    })
+}
+
+/// What a 1 kHz sine stepping from -40 to -6 dBFS and back does to the
+/// metered reduction.
+struct StepResponse {
+    /// Frames to 63.2 % of the rise in reduction, in dB, towards the mean
+    /// formula's value.
+    rise: f64,
+    /// Frames to 63.2 % of the fall in reduction, in dB, from its value at
+    /// the step.
+    fall: f64,
+    /// The largest reduction metered while loud and after the fall.
+    largest_db: f64,
+}
+
+fn step_response(attack_ms: f32, release_ms: f32) -> StepResponse {
+    const CYCLE: usize = 48;
+    let (quiet, loud) = (amp(-40.0), amp(-6.0));
+    let mut c = make(48_000, 1, step_config(attack_ms, release_ms));
+    let slower = attack_ms.max(release_ms) as f64;
+    let before = ((8.0 * slower * 48.0) as usize).max(12_000).div_ceil(CYCLE) * CYCLE;
+    let during = (((8.0 * slower * 48.0) as usize).max(19_200) + 4_800).div_ceil(CYCLE) * CYCLE;
+    let after = ((8.0 * release_ms as f64 * 48.0) as usize).max(4_800);
+
+    let (_, _, head) = sine_frames(&mut c, 0, before, quiet);
+    assert_eq!(
+        *head.last().unwrap(),
+        0.0,
+        "{attack_ms}/{release_ms} ms: quiet compressed"
+    );
+    let (_, _, up) = sine_frames(&mut c, before, during, loud);
+    let (_, _, down) = sine_frames(&mut c, before + during, after, quiet);
+
+    let target = mean_reduction_db(loud, 0.1, 0.75);
+    let at_fall = *up.last().unwrap();
+    StepResponse {
+        rise: frames_to(0.0, &up, 0.632 * target),
+        fall: frames_to(at_fall, &down, 0.368 * at_fall),
+        largest_db: up.iter().chain(&down).copied().fold(0.0, f64::max),
+    }
+}
+
+/// The times to 63.2 % follow the settings in the same proportion as at
+/// 100 ms, within 10 % or one frame, and each column is flat across the
+/// other setting.
+#[test]
+fn linear_excess_short_times_follow_the_setting() {
+    let reference = step_response(100.0, 100.0);
+    let attack_multiple = reference.rise / frames_of(100.0, 48_000);
+    let release_multiple = reference.fall / frames_of(100.0, 48_000);
+    println!("at 100 ms: rise {attack_multiple:.4} x, fall {release_multiple:.4} x");
+
+    let mut rise = [[0.0f64; SHORT_RELEASES.len()]; SHORT_ATTACKS.len()];
+    let mut fall = [[0.0f64; SHORT_RELEASES.len()]; SHORT_ATTACKS.len()];
+    let mut failures = Vec::new();
+    for (i, &a) in SHORT_ATTACKS.iter().enumerate() {
+        for (j, &r) in SHORT_RELEASES.iter().enumerate() {
+            let s = step_response(a, r);
+            rise[i][j] = s.rise;
+            fall[i][j] = s.fall;
+            let want_rise = attack_multiple * frames_of(a, 48_000);
+            let want_fall = release_multiple * frames_of(r, 48_000);
+            println!(
+                "attack {a} ms, release {r} ms: rise {:.2} frames (want {want_rise:.2}), \
+                 fall {:.2} frames (want {want_fall:.2})",
+                s.rise, s.fall
+            );
+            if !near_frames(s.rise, want_rise) {
+                failures.push(format!(
+                    "attack {a} ms, release {r} ms: rise {:.2} frames, want {want_rise:.2}",
+                    s.rise
+                ));
+            }
+            if !near_frames(s.fall, want_fall) {
+                failures.push(format!(
+                    "attack {a} ms, release {r} ms: fall {:.2} frames, want {want_fall:.2}",
+                    s.fall
+                ));
+            }
+        }
+    }
+
+    let flat = |v: &[f64]| {
+        let lo = v.iter().copied().fold(f64::MAX, f64::min);
+        let hi = v.iter().copied().fold(f64::MIN, f64::max);
+        hi - lo <= 2.0f64.max(0.03 * hi)
+    };
+    for (i, &a) in SHORT_ATTACKS.iter().enumerate() {
+        if !flat(&rise[i]) {
+            failures.push(format!(
+                "attack {a} ms: rise frames {:?} move with release",
+                rise[i]
+            ));
+        }
+    }
+    for (j, &r) in SHORT_RELEASES.iter().enumerate() {
+        let column: Vec<f64> = fall.iter().map(|row| row[j]).collect();
+        if !flat(&column) {
+            failures.push(format!(
+                "release {r} ms: fall frames {column:?} move with attack"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} timing failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The steady reduction at every pair of the short-time table, with and
+/// without hold, is within 0.05 dB of the mean-magnitude formula.
+#[test]
+fn linear_excess_steady_level_at_short_times_is_the_mean() {
+    const SETTLE: usize = 19_200;
+    let peak = amp(-6.0);
+    let want = mean_reduction_db(peak, 0.1, 0.75);
+    let x: Vec<f32> = (0..SETTLE + 4_800)
+        .map(|n| (peak * (std::f64::consts::TAU * n as f64 / 48.0).sin()) as f32)
+        .collect();
+    let energy = |s: &[f32]| -> f64 { s[SETTLE..].iter().map(|&v| (v as f64).powi(2)).sum() };
+
+    let mut failures = Vec::new();
+    for a in SHORT_ATTACKS {
+        for r in SHORT_RELEASES {
+            for hold_ms in [0.0f32, 10.0] {
+                let config = edit(step_config(a, r), |s| s.hold_ms = hold_ms);
+                let mut c = make(48_000, 1, config);
+                let mut y = x.clone();
+                for block in y.chunks_mut(512) {
+                    c.process(&mut [block]).unwrap();
+                }
+                let got = -10.0 * (energy(&y) / energy(&x)).log10();
+                if !((got - want).abs() < 0.05) {
+                    failures.push(format!(
+                        "attack {a} ms, release {r} ms, hold {hold_ms} ms: \
+                         {got:.4} dB, want {want:.4} dB"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} steady levels off the mean:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The metered reduction never passes the steady value by more than
+/// 0.1 dB at any pair of the short-time table.
+#[test]
+fn linear_excess_short_times_do_not_overshoot() {
+    let steady = mean_reduction_db(amp(-6.0), 0.1, 0.75);
+    let mut failures = Vec::new();
+    for a in SHORT_ATTACKS {
+        for r in SHORT_RELEASES {
+            let s = step_response(a, r);
+            if s.largest_db > steady + 0.1 {
+                failures.push(format!(
+                    "attack {a} ms, release {r} ms: {:.4} dB, steady {steady:.4} dB",
+                    s.largest_db
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} overshoots:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A change of attack or release while playing, on constant levels.
+struct Switch {
+    name: &'static str,
+    attack_ms: f32,
+    release_ms: f32,
+    /// Levels and frame counts before the change.
+    before: &'static [(f32, usize)],
+    change: fn(&mut Compressor),
+    /// The level after the change.
+    after: f32,
+    /// Where the measure (reduction or level) ends, if known.
+    end: Option<(f64, f64)>,
+}
+
+/// Runs `s` through a compressor built from `config`, with `frames` frames
+/// after the change. Returns each frame's input and output, the index of the
+/// first frame after the change, and the compressor.
+fn run_switch(
+    config: CompressorConfig,
+    s: &Switch,
+    frames: usize,
+) -> (Vec<(f32, f32)>, usize, Compressor) {
+    let mut c = make(48_000, 1, config);
+    let mut trace = Vec::new();
+    for &(level, n) in s.before {
+        trace.extend(mono(&mut c, vec![level; n]).into_iter().map(|y| (level, y)));
+    }
+    let at = trace.len();
+    (s.change)(&mut c);
+    trace.extend(
+        mono(&mut c, vec![s.after; frames])
+            .into_iter()
+            .map(|y| (s.after, y)),
+    );
+    (trace, at, c)
+}
+
+/// Each frame's change in gain reduction after the switch stays within one
+/// step of the new attack (as it grows) or the new release (as it shrinks).
+#[test]
+fn decibel_switching_into_or_out_of_the_short_range_moves_at_the_new_rate() {
+    let take = |ms: f32| 1.0 - (-1.0 / (ms as f64 * 48.0)).exp();
+    let switches = [
+        Switch {
+            name: "release into the short range",
+            attack_ms: 1.0,
+            release_ms: 2000.0,
+            before: &[(1.0, 4800), (0.01, 1000)],
+            change: |c| c.set_release_ms(0.5),
+            after: 0.01,
+            end: Some((-1e-3, 1e-2)),
+        },
+        Switch {
+            name: "release out of the short range",
+            attack_ms: 1.0,
+            release_ms: 0.5,
+            before: &[(1.0, 4800), (0.01, 10)],
+            change: |c| c.set_release_ms(2000.0),
+            after: 0.01,
+            end: Some((9.0, 10.0)),
+        },
+        Switch {
+            name: "attack into the short range",
+            attack_ms: 200.0,
+            release_ms: 100.0,
+            before: &[(0.01, 4800), (1.0, 100)],
+            change: |c| c.set_attack_ms(0.05),
+            after: 1.0,
+            end: Some((14.99, 15.01)),
+        },
+        Switch {
+            name: "attack out of the short range",
+            attack_ms: 0.05,
+            release_ms: 100.0,
+            before: &[(0.01, 4800), (1.0, 2)],
+            change: |c| c.set_attack_ms(200.0),
+            after: 1.0,
+            end: Some((10.5, 11.5)),
+        },
+    ];
+    for s in &switches {
+        let config = with(|cfg| {
+            cfg.attack_ms = s.attack_ms;
+            cfg.release_ms = s.release_ms;
+            cfg.hold_ms = 0.0;
+        });
+        let (trace, at, c) = run_switch(config, s, 4_800);
+        // 0 dBFS is 20 dB over the threshold: 15 dB of reduction.
+        let rise = 15.0 * take(c.attack_ms()) + 1e-3;
+        let fall = 15.0 * take(c.release_ms()) + 1e-3;
+        let gr: Vec<f64> = trace
+            .iter()
+            .map(|&(x, y)| -db(y as f64 / x as f64))
+            .collect();
+        for k in at..gr.len() {
+            let step = gr[k] - gr[k - 1];
+            assert!(
+                step <= rise && -step <= fall,
+                "{}: step of {step} dB at frame {k}",
+                s.name
+            );
+        }
+        if let Some((lo, hi)) = s.end {
+            let last = *gr.last().unwrap();
+            assert!(
+                (lo..=hi).contains(&last),
+                "{}: ends at {last} dB",
+                s.name
+            );
+        }
+    }
+}
+
+/// With kept fraction 0 the output gives the detector level back. After a
+/// switch, each frame's move of the level towards the input is no more than
+/// one step of the new release when falling, or of the faster of the new
+/// attack and release when rising.
+#[test]
+fn linear_excess_switching_into_or_out_of_the_short_range_moves_at_the_new_rate() {
+    const T: f64 = 0.1; // -20 dBFS
+    let take = |ms: f32| 1.0 - (-1.0 / (ms as f64 * 48.0)).exp();
+    let switches = [
+        Switch {
+            name: "release into the short range",
+            attack_ms: 1.0,
+            release_ms: 2000.0,
+            before: &[(1.0, 9600), (0.2, 1000)],
+            change: |c| c.set_release_ms(0.5),
+            after: 0.2,
+            end: Some((0.199, 0.201)),
+        },
+        Switch {
+            name: "release out of the short range",
+            attack_ms: 1.0,
+            release_ms: 0.5,
+            before: &[(1.0, 9600), (0.2, 10)],
+            change: |c| c.set_release_ms(2000.0),
+            after: 0.2,
+            end: Some((0.65, 0.75)),
+        },
+        Switch {
+            name: "attack into the short range",
+            attack_ms: 200.0,
+            release_ms: 100.0,
+            before: &[(0.2, 9600), (1.0, 100)],
+            change: |c| c.set_attack_ms(0.05),
+            after: 1.0,
+            end: Some((0.99, 1.001)),
+        },
+        Switch {
+            name: "attack out of the short range",
+            attack_ms: 0.05,
+            release_ms: 100.0,
+            before: &[(0.2, 9600), (1.0, 20)],
+            change: |c| c.set_attack_ms(200.0),
+            after: 1.0,
+            end: None,
+        },
+    ];
+    for s in &switches {
+        let config = linear(|cfg| {
+            cfg.threshold_db = -20.0;
+            cfg.kept_fraction = 0.0;
+            cfg.attack_ms = s.attack_ms;
+            cfg.release_ms = s.release_ms;
+            cfg.hold_ms = 0.0;
+        });
+        let (trace, at, c) = run_switch(config, s, 4_800);
+        let falling = take(c.release_ms());
+        let rising = take(c.attack_ms()).max(falling);
+        let level: Vec<f64> = trace
+            .iter()
+            .map(|&(x, y)| T * x as f64 / y as f64)
+            .collect();
+        for k in at..level.len() {
+            let x = trace[k].0 as f64;
+            let gap = x - level[k - 1];
+            let allowed = if gap < 0.0 { falling } else { rising } * gap.abs() * 1.001 + 1e-6;
+            let moved = (level[k] - level[k - 1]).abs();
+            assert!(
+                moved <= allowed,
+                "{}: level moved {moved} at frame {k}, allowed {allowed}",
+                s.name
+            );
+        }
+        if let Some((lo, hi)) = s.end {
+            let last = *level.last().unwrap();
+            assert!(
+                (lo..=hi).contains(&last),
+                "{}: level ends at {last}",
+                s.name
+            );
+        }
+    }
+}
+
+/// At the shortest settings, every rate, both curves, keyed and unkeyed:
+/// no NaN or infinity in the output, and silence and subnormal input settle
+/// the state to exact zeros.
+#[test]
+fn shortest_times_stay_finite_and_settle_to_exact_silence() {
+    for rate in RATES {
+        for curve in [CurveMode::Decibel, CurveMode::LinearExcess] {
+            for hold_ms in [0.0f32, 10.0] {
+                let config = with(|s| {
+                    s.curve = curve;
+                    s.knee_db = 6.0;
+                    s.attack_ms = 0.0;
+                    s.release_ms = 0.0;
+                    s.hold_ms = hold_ms;
+                    s.output_gain_db = -6.0;
+                });
+                let name = format!("{rate} Hz, {curve:?}, hold {hold_ms} ms");
+                let mut c = make(rate, 2, config);
+                assert_eq!((c.attack_ms(), c.release_ms()), (0.05, 0.5), "{name}");
+
+                let frames = rate as usize / 10;
+                let mut loud = noise(frames, 150, 4.0);
+                loud[frames / 2] = f32::NAN;
+                loud[frames / 2 + 1] = f32::INFINITY;
+                loud[frames / 2 + 2] = f32::MAX;
+                let (mut l, mut r) = (loud.clone(), noise(frames, 151, 1.0));
+                c.process(&mut [&mut l[..], &mut r[..]]).unwrap();
+                assert!(
+                    l.iter().chain(&r).all(|v| v.is_finite()),
+                    "{name}: unkeyed"
+                );
+
+                let key = stepped(frames, 152, frames / 7, &[0.0, 1.0, 1e-3, 100.0]);
+                let (mut l, mut r) = (noise(frames, 153, 0.5), noise(frames, 154, 0.5));
+                c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..], &loud[..]])
+                    .unwrap();
+                assert!(l.iter().chain(&r).all(|v| v.is_finite()), "{name}: keyed");
+                let meter = c.gain_reduction_db();
+                assert!(meter.is_finite() && meter >= 0.0, "{name}: meter {meter}");
+
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![1e-40f32; frames]);
+                c.process(&mut [&mut l[..], &mut r[..]]).unwrap();
+                assert!(l.iter().chain(&r).all(|&v| v == 0.0), "{name}: silence");
+                assert_eq!(c.gain_reduction_db(), 0.0, "{name}: silence");
+            }
+        }
+    }
+}
+
 // ---------- platforms and speed ----------
 
 /// Record the value once with portable maths on, then run this test on every
@@ -2046,6 +2708,41 @@ fn linear_excess_speed() {
             assert!(
                 linear <= decibel * 1.2,
                 "{channels} ch, block {block}: linear excess {linear:.2} against decibel {decibel:.2}"
+            );
+        }
+    }
+}
+
+/// `cargo test --release --test compressor speed -- --ignored --nocapture`
+///
+/// The shortest attack and release cost no more per frame than the default
+/// times (within 1.2 times, for measurement noise), on noise, silence and
+/// subnormal input, in both curves.
+#[test]
+#[ignore = "timing: run alone, in release"]
+fn short_times_speed() {
+    for curve in [CurveMode::Decibel, CurveMode::LinearExcess] {
+        let config = with(|s| {
+            s.output_gain_db = -6.0;
+            s.curve = curve;
+        });
+        let short = edit(config, |s| {
+            s.attack_ms = 0.05;
+            s.release_ms = 0.5;
+        });
+        for (name, source) in [
+            ("noise", noise(491_520, 20, 1.0)),
+            ("silence", vec![0.0f32; 491_520]),
+            ("subnormal", vec![1e-40f32; 491_520]),
+        ] {
+            let usual = ns_per_frame_in_blocks(&mut make(48_000, 2, config), &source, 128, false);
+            let fast = ns_per_frame_in_blocks(&mut make(48_000, 2, short), &source, 128, false);
+            println!(
+                "{curve:?}, {name}: default times {usual:.2} ns/frame, shortest {fast:.2} ns/frame"
+            );
+            assert!(
+                fast <= usual * 1.2,
+                "{curve:?}, {name}: shortest {fast:.2} against default {usual:.2}"
             );
         }
     }

@@ -34,8 +34,8 @@ const MAX_CHANNELS: usize = 8;
 const THRESHOLD_DB: (f32, f32) = (-60.0, 0.0);
 const RATIO: (f32, f32) = (1.0, 20.0);
 const KNEE_DB: (f32, f32) = (0.0, 24.0);
-const ATTACK_MS: (f32, f32) = (0.1, 200.0);
-const RELEASE_MS: (f32, f32) = (10.0, 2000.0);
+const ATTACK_MS: (f32, f32) = (0.05, 200.0);
+const RELEASE_MS: (f32, f32) = (0.5, 2000.0);
 const HOLD_MS: (f32, f32) = (0.0, 50.0);
 const OUTPUT_GAIN_DB: (f32, f32) = (-24.0, 24.0);
 const MIX_PERCENT: (f32, f32) = (0.0, 100.0);
@@ -133,6 +133,12 @@ pub enum CurveMode {
     /// the attack and release: `2 / pi` of the peak for a sine. Changes
     /// smaller than an eighth of the level move at the release time.
     ///
+    /// An average follows the waveform more closely the shorter its time.
+    /// At attack or release times near or below the period of the signal,
+    /// the detector level, and with it the gain, ripples about the mean
+    /// magnitude while that time is in use; the average of the level is
+    /// still the mean magnitude.
+    ///
     /// When a fall of more than an eighth is recognised (within about
     /// 1.5 ms for a large fall), the detector stays where it is until the
     /// hold time, rounded up to whole frames, has passed since the fall
@@ -158,9 +164,9 @@ pub struct CompressorConfig {
     /// Full width of the knee, 0 (hard) to 24 dB. Default 6. Not used by
     /// [`CurveMode::LinearExcess`].
     pub knee_db: f32,
-    /// Attack time, 0.1 to 200 ms. Default 10.
+    /// Attack time, 0.05 to 200 ms. Default 10.
     pub attack_ms: f32,
-    /// Release time, 10 to 2000 ms. Default 100.
+    /// Release time, 0.5 to 2000 ms. Default 100.
     pub release_ms: f32,
     /// How long a peak is held before release starts, 0 to 50 ms. Default 10.
     ///
@@ -422,13 +428,13 @@ impl Compressor {
         self.update_targets();
     }
 
-    /// Sets the attack time, 0.1 to 200 ms. NaN is ignored.
+    /// Sets the attack time, 0.05 to 200 ms. NaN is ignored.
     pub fn set_attack_ms(&mut self, ms: f32) {
         self.config.attack_ms = in_range(ms, ATTACK_MS, self.config.attack_ms);
         self.update_times();
     }
 
-    /// Sets the release time, 10 to 2000 ms. NaN is ignored.
+    /// Sets the release time, 0.5 to 2000 ms. NaN is ignored.
     pub fn set_release_ms(&mut self, ms: f32) {
         self.config.release_ms = in_range(ms, RELEASE_MS, self.config.release_ms);
         self.update_times();
