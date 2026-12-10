@@ -67,7 +67,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut left = vec![0.8_f32; 4800];
     let mut right = vec![0.8_f32; 4800];
 
-    let config = CompressorConfig { threshold_db: -20.0, ratio: 4.0, ..Default::default() };
+    let mut config = CompressorConfig::new();
+    config.threshold_db = -20.0;
+    config.ratio = 4.0;
     let mut compressor = Compressor::new(48_000, 2, config)?;
     compressor.process(&mut [&mut left[..], &mut right[..]])?;
 

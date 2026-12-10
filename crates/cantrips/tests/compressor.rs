@@ -47,7 +47,10 @@ fn base() -> CompressorConfig {
 }
 
 /// `config` with the changes made by `change`.
-fn edit(mut config: CompressorConfig, change: impl FnOnce(&mut CompressorConfig)) -> CompressorConfig {
+fn edit(
+    mut config: CompressorConfig,
+    change: impl FnOnce(&mut CompressorConfig),
+) -> CompressorConfig {
     change(&mut config);
     config
 }
@@ -679,7 +682,10 @@ fn meter_reads_the_applied_reduction_with_a_key() {
     let meter = c.gain_reduction_db() as f64;
     assert!((meter - 15.0).abs() < 0.01, "meter {meter}");
     let applied = -db(out[4799] as f64 / 0.1f32 as f64);
-    assert!((applied - meter).abs() < 0.001, "applied {applied}, meter {meter}");
+    assert!(
+        (applied - meter).abs() < 0.001,
+        "applied {applied}, meter {meter}"
+    );
 }
 
 #[test]
@@ -911,7 +917,11 @@ fn key_gain_moves_the_threshold_by_its_amount() {
     ] {
         let mut c = make(48_000, 1, edit(config, |s| s.key_gain_db = gain_db as f32));
         let gained = keyed_mono(&mut c, main.clone(), &at(level_db));
-        let moved = keyed_mono(&mut make(48_000, 1, config), main.clone(), &at(level_db + gain_db));
+        let moved = keyed_mono(
+            &mut make(48_000, 1, config),
+            main.clone(),
+            &at(level_db + gain_db),
+        );
         for (i, (a, b)) in gained.iter().zip(&moved).enumerate() {
             assert!(
                 (a - b).abs() <= 1e-4 * a.abs().max(b.abs()),
@@ -920,7 +930,10 @@ fn key_gain_moves_the_threshold_by_its_amount() {
         }
         // The key really compressed.
         assert!(
-            gained.iter().zip(&main).any(|(y, x)| y.abs() < 0.9 * x.abs()),
+            gained
+                .iter()
+                .zip(&main)
+                .any(|(y, x)| y.abs() < 0.9 * x.abs()),
             "L {level_db}, G {gain_db}: no compression"
         );
     }
@@ -931,7 +944,10 @@ fn key_gain_does_not_touch_the_unkeyed_path() {
     let x = stepped(20_000, 110, 2_000, &[0.05, 1.0, 0.3]);
     let plain = mono(&mut make(48_000, 1, base()), x.clone());
     for key_gain_db in [-24.0f32, 24.0] {
-        let set = mono(&mut make(48_000, 1, with(|s| s.key_gain_db = key_gain_db)), x.clone());
+        let set = mono(
+            &mut make(48_000, 1, with(|s| s.key_gain_db = key_gain_db)),
+            x.clone(),
+        );
         assert_eq!(bits(&set), bits(&plain), "key gain {key_gain_db}");
     }
 
@@ -1046,7 +1062,11 @@ fn keyed_and_unkeyed_blocks_share_one_detector() {
             keyed = !keyed;
             n += 1;
         }
-        assert_eq!(all_bits(&mixed), all_bits(&reference), "{channels} channels");
+        assert_eq!(
+            all_bits(&mixed),
+            all_bits(&reference),
+            "{channels} channels"
+        );
     }
 }
 
@@ -1131,9 +1151,12 @@ mod previous_release {
 
     /// FNV-1a style hash over the sample bits, channel after channel.
     fn hash(channels: &[Vec<f32>]) -> u64 {
-        channels.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
-            (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3)
-        })
+        channels
+            .iter()
+            .flatten()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3)
+            })
     }
 
     fn gentle() -> CompressorConfig {
@@ -1199,7 +1222,10 @@ mod previous_release {
             "U1 unkeyed stereo gentle block128",
             hash(&run(
                 gentle(),
-                vec![stepped(F, 21, 12_000, &PEAKS), stepped(F, 22, 12_000, &PEAKS)],
+                vec![
+                    stepped(F, 21, 12_000, &PEAKS),
+                    stepped(F, 22, 12_000, &PEAKS),
+                ],
                 None,
                 128,
             )),

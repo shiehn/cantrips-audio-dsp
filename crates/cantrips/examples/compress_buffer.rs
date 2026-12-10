@@ -3,11 +3,9 @@
 use cantrips::compressor::{Compressor, CompressorConfig, CompressorError};
 
 fn main() -> Result<(), CompressorError> {
-    let config = CompressorConfig {
-        threshold_db: -20.0,
-        ratio: 4.0,
-        ..CompressorConfig::default()
-    };
+    let mut config = CompressorConfig::new();
+    config.threshold_db = -20.0;
+    config.ratio = 4.0;
     let mut compressor = Compressor::new(48_000, 2, config)?;
 
     // A 240 Hz square wave.
