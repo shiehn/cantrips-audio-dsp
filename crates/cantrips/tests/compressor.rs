@@ -1194,27 +1194,36 @@ fn check_probes(times: &[(f32, f32)]) {
         .iter()
         .flat_map(|&(a, r)| probes.iter().map(move |p| (a, r, p)))
         .collect();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 16);
-    let per = jobs.len().div_ceil(workers);
-    let measured: Vec<f64> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .chunks(per)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|&(a, r, p)| probe_gain_db(p, cycle, a, r))
-                        .collect::<Vec<f64>>()
+    // wasm32 has no threads (a spawn there aborts the program), so the web runs the jobs one after another.
+    #[cfg(target_arch = "wasm32")]
+    let measured: Vec<f64> = jobs
+        .iter()
+        .map(|&(a, r, p)| probe_gain_db(p, cycle, a, r))
+        .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let measured: Vec<f64> = {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 16);
+        let per = jobs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .chunks(per)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&(a, r, p)| probe_gain_db(p, cycle, a, r))
+                            .collect::<Vec<f64>>()
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        })
+    };
 
     let mut worst = 0.0f64;
     let mut failures = Vec::new();
