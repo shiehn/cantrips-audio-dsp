@@ -910,9 +910,8 @@ impl Compressor {
         self.hold.set_frames(hold);
         // At 0.1 ms and more this is the same arithmetic as the smoother's
         // attack, so the coefficient is identical.
-        let detector_attack = OnePole::new(
-            f64::from(attack_ms.max(DETECTOR_ATTACK_FLOOR_MS)) * frames_per_ms,
-        );
+        let detector_attack =
+            OnePole::new(f64::from(attack_ms.max(DETECTOR_ATTACK_FLOOR_MS)) * frames_per_ms);
         self.detector.set_times(
             detector_attack,
             self.smoother.release,

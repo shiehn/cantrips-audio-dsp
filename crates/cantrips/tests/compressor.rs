@@ -566,7 +566,12 @@ fn settings_are_brought_into_range() {
         ),
         (Compressor::set_ratio, Compressor::ratio, 1.0, 20.0),
         (Compressor::set_knee_db, Compressor::knee_db, 0.0, 24.0),
-        (Compressor::set_attack_ms, Compressor::attack_ms, 0.05, 200.0),
+        (
+            Compressor::set_attack_ms,
+            Compressor::attack_ms,
+            0.05,
+            200.0,
+        ),
         (
             Compressor::set_release_ms,
             Compressor::release_ms,
@@ -2250,7 +2255,7 @@ fn linear_excess_steady_level_at_short_times_is_the_mean() {
                     c.process(&mut [block]).unwrap();
                 }
                 let got = cycle_reduction_db(&x[SETTLE..], &y[SETTLE..]);
-                if !((got - want).abs() < 0.05) {
+                if (got - want).abs().partial_cmp(&0.05) != Some(std::cmp::Ordering::Less) {
                     failures.push(format!(
                         "attack {a} ms, release {r} ms, hold {hold_ms} ms: \
                          {got:.4} dB, want {want:.4} dB"
@@ -2357,7 +2362,11 @@ fn requested_pairs_rise_and_fall_on_target() {
     let mut failures = Vec::new();
     for p in &pairs {
         let s = step_response(p.attack_ms, p.release_ms);
-        assert!(s.finite, "set {}/{} ms: not finite", p.attack_ms, p.release_ms);
+        assert!(
+            s.finite,
+            "set {}/{} ms: not finite",
+            p.attack_ms, p.release_ms
+        );
         let want_rise = p.rise_ms * 48.0;
         let want_fall = p.fall_ms * 48.0;
         let rise_share = if (band_low..=band_high).contains(&p.stored_attack_ms) {
@@ -2503,11 +2512,7 @@ fn decibel_switching_into_or_out_of_the_short_range_moves_at_the_new_rate() {
         }
         if let Some((lo, hi)) = s.end {
             let last = *gr.last().unwrap();
-            assert!(
-                (lo..=hi).contains(&last),
-                "{}: ends at {last} dB",
-                s.name
-            );
+            assert!((lo..=hi).contains(&last), "{}: ends at {last} dB", s.name);
         }
     }
 }
@@ -2622,10 +2627,7 @@ fn shortest_times_stay_finite_and_settle_to_exact_silence() {
                 loud[frames / 2 + 2] = f32::MAX;
                 let (mut l, mut r) = (loud.clone(), noise(frames, 151, 1.0));
                 c.process(&mut [&mut l[..], &mut r[..]]).unwrap();
-                assert!(
-                    l.iter().chain(&r).all(|v| v.is_finite()),
-                    "{name}: unkeyed"
-                );
+                assert!(l.iter().chain(&r).all(|v| v.is_finite()), "{name}: unkeyed");
 
                 let key = stepped(frames, 152, frames / 7, &[0.0, 1.0, 1e-3, 100.0]);
                 let (mut l, mut r) = (noise(frames, 153, 0.5), noise(frames, 154, 0.5));
