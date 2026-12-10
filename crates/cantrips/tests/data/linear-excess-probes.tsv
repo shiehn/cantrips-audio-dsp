@@ -1,5 +1,5 @@
-# M1: steady gain (dB) of a 1 kHz sine against its peak level (dBFS); attack 100 ms, release 100 ms, output 0, sidechain 0
-# threshold	ratio_r	input_dBFS	gain_dB
+# Steady gain (dB) of a 1 kHz sine at 48 kHz against its peak level (dBFS): attack 100 ms, release 100 ms, output gain 0, no key
+# threshold	kept_fraction	input_dBFS	gain_dB
 0.01	0	-60	0.0001
 0.01	0	-59	-0.0001
 0.01	0	-58	0.0001
