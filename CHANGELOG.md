@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- A second compressor curve, chosen with `CompressorConfig::curve`,
+  `Compressor::set_curve` and `Compressor::curve`, and the new `CurveMode`
+  enum (`#[non_exhaustive]`):
+  - `CurveMode::Decibel`, the curve of earlier releases and the default;
+  - `CurveMode::LinearExcess`, which keeps a fraction `k` of the excess over
+    the threshold in linear terms: with detector level `d` and threshold `T`
+    as amplitudes, the gain is 1 up to `T` and `(T + k * (d - T)) / d`
+    above it. Its detector is a rectified average, which settles at a steady
+    signal's mean magnitude (`2 / pi` of a sine's peak), rising with the
+    attack and falling with the release. Ratio and knee are not used.
+- The kept fraction `k`: `CompressorConfig::kept_fraction`,
+  `Compressor::set_kept_fraction` and `Compressor::kept_fraction`, 0 to 1,
+  default 0.5, read only by the linear-excess curve. Out-of-range values
+  clamp; NaN keeps the current value (the default in a config).
+
+### Changed
+
+- Switching the curve while playing, or changing the kept fraction under the
+  linear-excess curve, moves the gain reduction from its current value to the
+  new one at the attack rate as it grows and the release rate as it shrinks.
+
+Output with the default curve is bit-identical to 0.2.0, keyed and unkeyed.
+
 ## 0.2.0
 
 ### Added

@@ -1,8 +1,10 @@
-//! A feed-forward peak compressor with a soft knee, hold and side-chain.
+//! A feed-forward compressor with a soft knee, hold and side-chain, and a
+//! choice of two gain curves.
 //!
-//! The gain curve and the smoothing in decibels follow D. Giannoulis,
-//! M. Massberg and J. D. Reiss, "Digital Dynamic Range Compressor Design:
-//! A Tutorial and Analysis", J. Audio Eng. Soc. 60(6), 2012.
+//! The default curve, [`CurveMode::Decibel`], and its smoothing in decibels
+//! follow D. Giannoulis, M. Massberg and J. D. Reiss, "Digital Dynamic Range
+//! Compressor Design: A Tutorial and Analysis", J. Audio Eng. Soc. 60(6),
+//! 2012.
 //!
 //! - **Level** is the sample peak: 0 dBFS is a magnitude of 1.0.
 //! - **Attack** is the time for the gain reduction, in dB, to cover 63.2 % of
@@ -13,13 +15,18 @@
 //!   the effective threshold for the side-chain by its amount. It has no
 //!   effect without a side-chain.
 //!
+//! The second curve, [`CurveMode::LinearExcess`], keeps a fraction of the
+//! excess over the threshold in linear terms and reads a rectified-average
+//! detector instead of the peak; see [`CurveMode`]. Threshold, attack,
+//! release, hold, output gain, mix and the key work the same way in both.
+//!
 //! The audio path uses only basic arithmetic. Its logarithm is the inverse
 //! hyperbolic tangent series and its exponential is the Taylor series, both
 //! after splitting off the power of two (M. Abramowitz and I. A. Stegun,
 //! "Handbook of Mathematical Functions", 1964, sections 4.1 and 4.2).
 
 use crate::math;
-use std::f64::consts::{LN_2, LOG2_10, LOG10_2, LOG10_E};
+use std::f64::consts::{FRAC_2_PI, FRAC_PI_2, LN_2, LOG2_10, LOG10_2, LOG10_E};
 use std::fmt;
 
 const MAX_CHANNELS: usize = 8;
@@ -33,6 +40,7 @@ const HOLD_MS: (f32, f32) = (0.0, 50.0);
 const OUTPUT_GAIN_DB: (f32, f32) = (-24.0, 24.0);
 const MIX_PERCENT: (f32, f32) = (0.0, 100.0);
 const KEY_GAIN_DB: (f32, f32) = (-24.0, 24.0);
+const KEPT_FRACTION: (f32, f32) = (0.0, 1.0);
 
 /// Frames handled per pass. This has no effect on the output.
 const CHUNK: usize = 64;
@@ -42,7 +50,8 @@ const BUCKETS: usize = 8;
 const MAX_PEAK: f32 = 100.0;
 /// -100 dBFS, which is below the knee at every setting.
 const MIN_PEAK: f32 = 1e-5;
-/// With no overshoot, a smoothed value below this many dB becomes 0.
+/// With no overshoot, a smoothed value below this many dB becomes 0. The
+/// rectified average uses the same bound as a level.
 const SNAP_DB: f64 = 1e-5;
 
 /// Every bit of an `f32` except the sign.
@@ -81,6 +90,35 @@ const EXP_SERIES: [f32; 6] = [
 /// is then in the low bits of the sum.
 const ROUND: f32 = 12_582_912.0;
 
+/// Which gain curve and detector a [`Compressor`] uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CurveMode {
+    /// A ratio in decibels with a soft knee, read from the held sample peak.
+    /// The default, and the only curve before 0.3.0. Its output is
+    /// bit-identical to 0.2.0.
+    #[default]
+    Decibel,
+    /// Keeps a fraction of the excess over the threshold, in linear terms,
+    /// read from a rectified average.
+    ///
+    /// With the detector level `d` and the threshold `T` as linear
+    /// amplitudes (1.0 is full scale), the gain is 1 when `d <= T` and
+    /// `(T + k * (d - T)) / d` above it, where `k` is the kept fraction
+    /// (see [`CompressorConfig::kept_fraction`]). In decibels this is a
+    /// ratio of about `1 / k` just above the threshold, tending to 1:1 far
+    /// above it. The ratio and knee settings are not used.
+    ///
+    /// The detector follows the frame's level (the largest magnitude across
+    /// the channels it reads, as with the default curve), smoothed by the
+    /// attack as it rises and the release as it falls. For a steady signal
+    /// it settles at the mean magnitude: `2 / pi` of the peak for a sine.
+    /// The hold keeps the detector level from falling for the hold time
+    /// (rounded up to whole frames) after it last rose; the release then
+    /// starts from the held level.
+    LinearExcess,
+}
+
 /// Settings for a [`Compressor`].
 ///
 /// Start from [`CompressorConfig::new`] (or [`Default::default`], which is
@@ -94,8 +132,10 @@ pub struct CompressorConfig {
     /// Level where compression starts, -60 to 0 dBFS. Default -18.
     pub threshold_db: f32,
     /// Input change per 1 dB of output change, 1 to 20. Default 4, for 4:1.
+    /// Not used by [`CurveMode::LinearExcess`].
     pub ratio: f32,
-    /// Full width of the knee, 0 (hard) to 24 dB. Default 6.
+    /// Full width of the knee, 0 (hard) to 24 dB. Default 6. Not used by
+    /// [`CurveMode::LinearExcess`].
     pub knee_db: f32,
     /// Attack time, 0.1 to 200 ms. Default 10.
     pub attack_ms: f32,
@@ -117,6 +157,12 @@ pub struct CompressorConfig {
     /// A key at level L with key gain G compresses as a key at L + G with
     /// key gain 0. It has no effect on [`Compressor::process`].
     pub key_gain_db: f32,
+    /// The gain curve and detector. Default [`CurveMode::Decibel`].
+    pub curve: CurveMode,
+    /// Share of the excess over the threshold that is kept, 0 (nothing: a
+    /// limiter) to 1 (all: no compression). Default 0.5. Read only by
+    /// [`CurveMode::LinearExcess`].
+    pub kept_fraction: f32,
 }
 
 impl Default for CompressorConfig {
@@ -138,6 +184,8 @@ impl CompressorConfig {
             output_gain_db: 0.0,
             mix_percent: 100.0,
             key_gain_db: 0.0,
+            curve: CurveMode::Decibel,
+            kept_fraction: 0.5,
         }
     }
 
@@ -153,6 +201,8 @@ impl CompressorConfig {
             output_gain_db: in_range(self.output_gain_db, OUTPUT_GAIN_DB, d.output_gain_db),
             mix_percent: in_range(self.mix_percent, MIX_PERCENT, d.mix_percent),
             key_gain_db: in_range(self.key_gain_db, KEY_GAIN_DB, d.key_gain_db),
+            curve: self.curve,
+            kept_fraction: in_range(self.kept_fraction, KEPT_FRACTION, d.kept_fraction),
         }
     }
 }
@@ -187,7 +237,10 @@ impl std::error::Error for CompressorError {}
 /// Processing, setters and [`reset`](Self::reset) do not allocate. Changes to
 /// threshold, ratio, knee, key gain, output gain and mix ramp over 20 ms.
 /// Changes to attack, release and hold apply at once without moving the
-/// current gain. Before the first frame after `new` or `reset`, every change
+/// current gain. A change of curve, or of the kept fraction under
+/// [`CurveMode::LinearExcess`], moves the gain reduction from its current
+/// value to the new one at the attack rate as it grows and the release rate
+/// as it shrinks. Before the first frame after `new` or `reset`, every change
 /// applies at once.
 #[derive(Clone, Debug)]
 pub struct Compressor {
@@ -214,6 +267,13 @@ pub struct Compressor {
     smoother: Smoother,
     /// Smoothed overshoot in dB.
     smoothed: f64,
+
+    /// The linear-excess curve at the current frame.
+    linear: LinearCurve,
+    /// The detector of the linear-excess curve.
+    detector: RectifiedAverage,
+    /// The move of the gain reduction after a change of curve.
+    handover: Handover,
 }
 
 impl Compressor {
@@ -250,6 +310,9 @@ impl Compressor {
             hold: PeakHold::default(),
             smoother: Smoother::default(),
             smoothed: 0.0,
+            linear: LinearCurve::default(),
+            detector: RectifiedAverage::default(),
+            handover: Handover::default(),
         };
         compressor.update_times();
         compressor.reset();
@@ -287,7 +350,7 @@ impl Compressor {
     /// 3. That level is multiplied by the key gain (see
     ///    [`set_key_gain_db`](Self::set_key_gain_db)).
     ///
-    /// The level then goes through the hold, the gain curve and the
+    /// The level then goes through the detector, the gain curve and the
     /// smoothing exactly as in [`process`](Self::process), which reads above
     /// +40 dBFS as +40 dBFS, and the one resulting gain is applied to every
     /// main channel. The detector state is shared with `process`, so keyed
@@ -310,6 +373,8 @@ impl Compressor {
     pub fn reset(&mut self) {
         self.hold.clear();
         self.smoothed = 0.0;
+        self.detector.clear();
+        self.handover = Handover::default();
         self.started = false;
         self.update_targets();
     }
@@ -321,12 +386,14 @@ impl Compressor {
     }
 
     /// Sets the ratio, 1 to 20. For example, 4 means 4:1. NaN is ignored.
+    /// Not used by [`CurveMode::LinearExcess`].
     pub fn set_ratio(&mut self, ratio: f32) {
         self.config.ratio = in_range(ratio, RATIO, self.config.ratio);
         self.update_targets();
     }
 
-    /// Sets the full knee width, 0 to 24 dB. NaN is ignored.
+    /// Sets the full knee width, 0 to 24 dB. NaN is ignored. Not used by
+    /// [`CurveMode::LinearExcess`].
     pub fn set_knee_db(&mut self, db: f32) {
         self.config.knee_db = in_range(db, KNEE_DB, self.config.knee_db);
         self.update_targets();
@@ -370,6 +437,46 @@ impl Compressor {
     pub fn set_key_gain_db(&mut self, db: f32) {
         self.config.key_gain_db = in_range(db, KEY_GAIN_DB, self.config.key_gain_db);
         self.update_targets();
+    }
+
+    /// Chooses the gain curve and detector.
+    ///
+    /// While audio is playing, the gain reduction moves from its current
+    /// value to the new curve's at the attack rate as it grows and the
+    /// release rate as it shrinks, so the switch does not click. The new
+    /// detector starts from an estimate taken from the old one.
+    pub fn set_curve(&mut self, curve: CurveMode) {
+        if curve == self.config.curve {
+            return;
+        }
+        let applied = self.reduction_db();
+        self.config.curve = curve;
+        if self.started {
+            match curve {
+                CurveMode::Decibel => self.seed_smoothed(),
+                CurveMode::LinearExcess => self.seed_detector(),
+            }
+            self.start_handover(applied);
+        }
+    }
+
+    /// Sets the share of the excess over the threshold that is kept, 0 to
+    /// 1. NaN is ignored. Read only by [`CurveMode::LinearExcess`].
+    ///
+    /// Under that curve, while audio is playing, the gain reduction moves to
+    /// the new value at the attack rate as it grows and the release rate as
+    /// it shrinks.
+    pub fn set_kept_fraction(&mut self, fraction: f32) {
+        let fraction = in_range(fraction, KEPT_FRACTION, self.config.kept_fraction);
+        if fraction == self.config.kept_fraction {
+            return;
+        }
+        let applied = self.reduction_db();
+        self.config.kept_fraction = fraction;
+        self.update_curve();
+        if self.started && self.config.curve == CurveMode::LinearExcess {
+            self.start_handover(applied);
+        }
     }
 
     /// The threshold setting in dBFS.
@@ -417,10 +524,20 @@ impl Compressor {
         self.config.key_gain_db
     }
 
+    /// The curve setting.
+    pub fn curve(&self) -> CurveMode {
+        self.config.curve
+    }
+
+    /// The kept fraction setting.
+    pub fn kept_fraction(&self) -> f32 {
+        self.config.kept_fraction
+    }
+
     /// Gain reduction at the last processed frame, in dB, before mix and
     /// output gain. It is 0 or positive.
     pub fn gain_reduction_db(&self) -> f32 {
-        (self.slope.current * self.smoothed) as f32
+        self.reduction_db() as f32
     }
 
     /// The added delay in frames, which is always 0.
@@ -472,7 +589,13 @@ impl Compressor {
                     }
                 }
             }
-            self.peaks_to_gains(&mut work[..end - start]);
+            match self.config.curve {
+                CurveMode::Decibel if !self.handover.active => {
+                    self.peaks_to_gains(&mut work[..end - start]);
+                }
+                CurveMode::Decibel => self.peaks_to_gains_handing_over(&mut work[..end - start]),
+                CurveMode::LinearExcess => self.levels_to_gains(&mut work[..end - start]),
+            }
             for channel in channels.iter_mut() {
                 apply_gains(&mut channel[start..end], &work);
             }
@@ -540,6 +663,123 @@ impl Compressor {
         }
     }
 
+    /// [`peaks_to_gains`](Self::peaks_to_gains) while the gain reduction is
+    /// still moving over from another curve. Once it has arrived, the frame
+    /// is done exactly as there.
+    fn peaks_to_gains_handing_over(&mut self, work: &mut [f32]) {
+        self.hold.run(work);
+        for value in work.iter_mut() {
+            if self.ramp_left > 0 {
+                self.advance_ramps();
+            }
+            let over = self.curve.overshoot_db(*value);
+            self.smoothed = self.smoother.next(self.smoothed, over);
+            *value = if self.handover.active {
+                let reduction = self.hand_over(self.slope.current * self.smoothed);
+                self.curve.mixed(db_to_scale(-reduction))
+            } else {
+                self.curve.gain(self.smoothed as f32)
+            };
+        }
+    }
+
+    /// Replaces the level of each frame with its gain on the linear-excess
+    /// curve.
+    ///
+    /// Both branches do the same arithmetic on each frame, so the output does
+    /// not depend on where a chunk starts.
+    fn levels_to_gains(&mut self, work: &mut [f32]) {
+        if self.ramp_left > 0 || self.handover.active {
+            for value in work.iter_mut() {
+                if self.ramp_left > 0 {
+                    self.advance_ramps();
+                }
+                let level = self.detector.next(&self.smoother, *value) as f32;
+                *value = if self.handover.active {
+                    let reduction = self.hand_over(self.linear.reduction_db(level));
+                    self.linear.mixed(db_to_scale(-reduction))
+                } else {
+                    self.linear.gain(level)
+                };
+            }
+        } else {
+            // Only the detector has to run one frame at a time. The compiler
+            // can vectorise the gains.
+            let smoother = self.smoother;
+            let mut detector = self.detector;
+            for value in work.iter_mut() {
+                *value = detector.next(&smoother, *value) as f32;
+            }
+            self.detector = detector;
+            let curve = self.linear;
+            for value in work.iter_mut() {
+                *value = curve.gain(*value);
+            }
+        }
+    }
+
+    /// One frame of the move to the current curve's gain reduction,
+    /// `target` in dB. Returns the reduction to apply.
+    ///
+    /// The applied reduction follows the target through the attack and
+    /// release smoothing. The move ends when the two meet: when they are
+    /// within `SNAP_DB`, or when the target crosses the applied value, which
+    /// then moves by no more than the target moved in that frame.
+    fn hand_over(&mut self, target: f64) -> f64 {
+        let handover = &mut self.handover;
+        let before = target - handover.applied;
+        if before * handover.gap < 0.0 || (before < SNAP_DB && before > -SNAP_DB) {
+            handover.active = false;
+            return target;
+        }
+        handover.applied = self.smoother.next(handover.applied, target as f32);
+        handover.gap = target - handover.applied;
+        handover.applied
+    }
+
+    fn start_handover(&mut self, applied: f64) {
+        self.handover = Handover {
+            active: true,
+            applied,
+            gap: 0.0,
+        };
+    }
+
+    /// The gain reduction now applied, in dB.
+    fn reduction_db(&self) -> f64 {
+        if self.handover.active {
+            return self.handover.applied;
+        }
+        match self.config.curve {
+            CurveMode::Decibel => self.slope.current * self.smoothed,
+            CurveMode::LinearExcess => self.linear.reduction_db(self.detector.held as f32),
+        }
+    }
+
+    /// Starts the rectified average from the peak level implied by the
+    /// smoothed overshoot, taken as a sine's peak.
+    fn seed_detector(&mut self) {
+        let level = if self.smoothed > 0.0 {
+            let peak = smaller(
+                db_to_scale(self.threshold.current + self.smoothed),
+                MAX_PEAK,
+            );
+            f64::from(peak) * FRAC_2_PI
+        } else {
+            0.0
+        };
+        self.detector.seed(level);
+    }
+
+    /// Starts the smoothed overshoot from the rectified average, taken as a
+    /// sine's mean magnitude. The peak hold, unused by the other curve, is
+    /// cleared.
+    fn seed_smoothed(&mut self) {
+        let peak = smaller((self.detector.held * FRAC_PI_2) as f32, MAX_PEAK);
+        self.smoothed = f64::from(self.curve.overshoot_db(peak));
+        self.hold.clear();
+    }
+
     /// Moves the ramps on by one frame. Finished ramps stay where they are.
     fn advance_ramps(&mut self) {
         self.ramp_left = self.ramp_left.saturating_sub(1);
@@ -555,6 +795,7 @@ impl Compressor {
     fn update_curve(&mut self) {
         let knee = self.knee.current as f32;
         let mix = self.mix.current as f32;
+        let output = exp2((self.output_db.current * LOG2_PER_DB) as f32);
         self.curve = Curve {
             threshold: self.threshold.current as f32,
             knee,
@@ -563,7 +804,14 @@ impl Compressor {
             octaves_per_db: (-self.slope.current * LOG2_PER_DB) as f32,
             dry: 1.0 - mix,
             mix,
-            output: exp2((self.output_db.current * LOG2_PER_DB) as f32),
+            output,
+        };
+        self.linear = LinearCurve {
+            threshold: db_to_scale(self.threshold.current),
+            cut: 1.0 - self.config.kept_fraction,
+            dry: 1.0 - mix,
+            mix,
+            output,
         };
     }
 
@@ -599,8 +847,9 @@ impl Compressor {
             attack: OnePole::new(f64::from(self.config.attack_ms) * frames_per_ms),
             release: OnePole::new(f64::from(self.config.release_ms) * frames_per_ms),
         };
-        self.hold
-            .set_frames(f64::from(self.config.hold_ms) * frames_per_ms);
+        let hold = f64::from(self.config.hold_ms) * frames_per_ms;
+        self.hold.set_frames(hold);
+        self.detector.set_hold_frames(whole_frames_up(hold));
     }
 }
 
@@ -639,6 +888,144 @@ impl Curve {
         let compressed = exp2(over * self.octaves_per_db);
         self.output * (self.dry + self.mix * compressed)
     }
+
+    /// The whole gain for a compressed gain given as a factor.
+    #[inline(always)]
+    fn mixed(&self, compressed: f32) -> f32 {
+        self.output * (self.dry + self.mix * compressed)
+    }
+}
+
+/// The linear-excess curve, mix and output gain, without branches.
+#[derive(Clone, Copy, Debug, Default)]
+struct LinearCurve {
+    /// The threshold as a linear amplitude.
+    threshold: f32,
+    /// `1 - kept fraction`: the share of the excess that is removed.
+    cut: f32,
+    /// `1 - mix`.
+    dry: f32,
+    mix: f32,
+    output: f32,
+}
+
+impl LinearCurve {
+    /// The gain before mix and output gain for a detector level.
+    ///
+    /// Written as `1 - cut * (d - T) / d`, which equals
+    /// `(T + k * (d - T)) / d`. It is exactly 1 at or below the threshold
+    /// and with a kept fraction of 1. The level is at least `MIN_PEAK` in
+    /// the division, so a silent detector gives 0 over a positive number.
+    #[inline(always)]
+    fn compressed(&self, level: f32) -> f32 {
+        let excess = larger(level - self.threshold, 0.0);
+        1.0 - self.cut * (excess / larger(level, MIN_PEAK))
+    }
+
+    /// The whole gain for a detector level. Exactly `output` at or below
+    /// the threshold.
+    #[inline(always)]
+    fn gain(&self, level: f32) -> f32 {
+        self.mixed(self.compressed(level))
+    }
+
+    #[inline(always)]
+    fn mixed(&self, compressed: f32) -> f32 {
+        self.output * (self.dry + self.mix * compressed)
+    }
+
+    /// The gain reduction in dB for a detector level, 0 or positive.
+    #[inline(always)]
+    fn reduction_db(&self, level: f32) -> f64 {
+        f64::from(0.0 - level_db(self.compressed(level)))
+    }
+}
+
+/// The detector of the linear-excess curve: the smoothed frame level, held
+/// after it falls.
+#[derive(Clone, Copy, Debug, Default)]
+struct RectifiedAverage {
+    /// The frame level smoothed by the attack and release. For a steady
+    /// signal this settles at the mean of the level.
+    average: f64,
+    /// The level the curve reads. Never below `average`.
+    held: f64,
+    /// Frames left before `held` may fall.
+    hold_left: u32,
+    hold_frames: u32,
+}
+
+impl RectifiedAverage {
+    fn clear(&mut self) {
+        *self = Self {
+            hold_frames: self.hold_frames,
+            ..Self::default()
+        };
+    }
+
+    fn seed(&mut self, level: f64) {
+        self.average = level;
+        self.held = level;
+        self.hold_left = 0;
+    }
+
+    fn set_hold_frames(&mut self, frames: u32) {
+        self.hold_frames = frames;
+        self.hold_left = self.hold_left.min(frames);
+    }
+
+    /// Takes the frame level and returns the held level.
+    ///
+    /// While `held` rises with `average`, it is `average`. When `average`
+    /// falls, `held` stays for the hold time, then falls from where it is
+    /// at the release rate towards the frame level, never below `average`,
+    /// so it joins `average` again without a jump. With no hold, and once
+    /// they have joined, `held` is `average`.
+    #[inline(always)]
+    fn next(&mut self, smoother: &Smoother, level: f32) -> f64 {
+        let level = smaller(level, MAX_PEAK);
+        let joined = self.hold_frames == 0 && self.held <= self.average;
+        let average = smoother.next(self.average, level);
+        self.average = average;
+        if joined {
+            self.held = average;
+            return average;
+        }
+        let held = self.held;
+        let input = f64::from(level);
+        let falling = held * smoother.release.keep + input * smoother.release.take;
+        let lower = if input < held { falling } else { held };
+        let lower = if input == 0.0 && lower < SNAP_DB {
+            0.0
+        } else {
+            lower
+        };
+        let waiting = self.hold_left > 0;
+        let after = if waiting {
+            held
+        } else {
+            larger_f64(lower, average)
+        };
+        let rose = average >= held;
+        self.held = if rose { average } else { after };
+        self.hold_left = if rose {
+            self.hold_frames
+        } else {
+            self.hold_left.saturating_sub(1)
+        };
+        self.held
+    }
+}
+
+/// The gain reduction while it moves over to a new curve.
+#[derive(Clone, Copy, Debug, Default)]
+struct Handover {
+    active: bool,
+    /// The reduction applied at the last frame, in dB.
+    applied: f64,
+    /// The target less the applied reduction at the last frame. 0 at the
+    /// start of a move.
+    gap: f64,
 }
 
 /// Coefficients of a one-pole filter.
@@ -791,8 +1178,19 @@ fn in_range(value: f32, (low, high): (f32, f32), if_nan: f32) -> f32 {
     }
 }
 
+/// `frames` rounded up to a whole number of frames.
+fn whole_frames_up(frames: f64) -> u32 {
+    let whole = frames as u32;
+    whole + u32::from(f64::from(whole) < frames)
+}
+
 #[inline(always)]
 fn larger(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+#[inline(always)]
+fn larger_f64(a: f64, b: f64) -> f64 {
     if a > b { a } else { b }
 }
 

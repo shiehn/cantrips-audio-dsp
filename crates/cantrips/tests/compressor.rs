@@ -1,6 +1,6 @@
 //! Tests for each compressor requirement.
 
-use cantrips::compressor::{Compressor, CompressorConfig, CompressorError};
+use cantrips::compressor::{Compressor, CompressorConfig, CompressorError, CurveMode};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -58,6 +58,14 @@ fn edit(
 /// [`base`] with the changes made by `change`.
 fn with(change: impl FnOnce(&mut CompressorConfig)) -> CompressorConfig {
     edit(base(), change)
+}
+
+/// [`base`] on the linear-excess curve, with the changes made by `change`.
+fn linear(change: impl FnOnce(&mut CompressorConfig)) -> CompressorConfig {
+    with(move |s| {
+        s.curve = CurveMode::LinearExcess;
+        change(s);
+    })
 }
 
 fn make(rate: u32, channels: usize, config: CompressorConfig) -> Compressor {
@@ -1113,6 +1121,466 @@ fn switching_between_keyed_and_unkeyed_blocks_moves_the_gain_smoothly() {
     }
 }
 
+// ---------- the linear-excess curve and rectified-average detector ----------
+
+/// One row of the measured probe table.
+struct Probe {
+    /// Threshold as a linear amplitude.
+    threshold: f64,
+    kept: f64,
+    input_dbfs: f64,
+    gain_db: f64,
+}
+
+const PROBE_TABLE: &str = include_str!("data/linear-excess-probes.tsv");
+
+fn read_probes() -> Vec<Probe> {
+    PROBE_TABLE
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let v: Vec<f64> = line
+                .split_whitespace()
+                .map(|f| f.parse().unwrap())
+                .collect();
+            assert_eq!(v.len(), 4, "bad probe line: {line}");
+            Probe {
+                threshold: v[0],
+                kept: v[1],
+                input_dbfs: v[2],
+                gain_db: v[3],
+            }
+        })
+        .collect()
+}
+
+/// The steady gain of a 1 kHz stereo sine at 48 kHz: output energy over
+/// input energy for the last 100 cycles, after eight time constants.
+fn probe_gain_db(p: &Probe, cycle: &[f64; 48]) -> f64 {
+    const SETTLE: usize = 38_400;
+    const MEASURE: usize = 4_800;
+    let config = linear(|s| {
+        s.threshold_db = (20.0 * p.threshold.log10()) as f32;
+        s.kept_fraction = p.kept as f32;
+        s.attack_ms = 100.0;
+        s.release_ms = 100.0;
+        s.hold_ms = 0.0;
+        s.output_gain_db = 0.0;
+        s.mix_percent = 100.0;
+        s.key_gain_db = 0.0;
+    });
+    let peak = amp(p.input_dbfs);
+    let x: Vec<f32> = (0..SETTLE + MEASURE)
+        .map(|n| (peak * cycle[n % 48]) as f32)
+        .collect();
+    let (mut l, mut r) = (x.clone(), x.clone());
+    make(48_000, 2, config)
+        .process(&mut [&mut l[..], &mut r[..]])
+        .unwrap();
+    let energy = |s: &[f32]| -> f64 { s[SETTLE..].iter().map(|&v| (v as f64).powi(2)).sum() };
+    10.0 * ((energy(&l) + energy(&r)) / (2.0 * energy(&x))).log10()
+}
+
+#[test]
+fn linear_excess_matches_the_measured_probes() {
+    let probes = read_probes();
+    assert_eq!(probes.len(), 1608);
+    let cycle: [f64; 48] =
+        std::array::from_fn(|n| (std::f64::consts::TAU * n as f64 / 48.0).sin());
+    let cycle = &cycle;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 16);
+    let per = probes.len().div_ceil(workers);
+    let measured: Vec<f64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = probes
+            .chunks(per)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| probe_gain_db(p, cycle))
+                        .collect::<Vec<f64>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+
+    let mut worst = 0.0f64;
+    let mut failures = Vec::new();
+    for (p, got) in probes.iter().zip(&measured) {
+        let error = (got - p.gain_db).abs();
+        worst = worst.max(error);
+        if !(error < 0.1) {
+            failures.push(format!(
+                "threshold {}, kept {}, input {} dBFS: got {got:.4} dB, table {:.4} dB",
+                p.threshold, p.kept, p.input_dbfs, p.gain_db
+            ));
+        }
+    }
+    println!("largest probe error: {worst:.4} dB");
+    assert!(
+        failures.is_empty(),
+        "{} probes off by 0.1 dB or more:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// With kept fraction 0 the gain above the threshold is `T / d`, so the
+/// output gives the detector level back.
+#[test]
+fn rectified_average_rises_with_attack_and_falls_with_release() {
+    const T: f64 = 0.001; // -60 dBFS
+    let level = |y: f32, x: f32| T * x as f64 / y as f64;
+
+    for ms in [1.0f32, 10.0, 100.0] {
+        let config = linear(|s| {
+            s.threshold_db = -60.0;
+            s.kept_fraction = 0.0;
+            s.attack_ms = ms;
+            s.release_ms = 10.0;
+            s.hold_ms = 0.0;
+        });
+        let mut c = make(48_000, 1, config);
+        mono(&mut c, vec![0.01; 48_000]);
+        let out = mono(&mut c, vec![1.0; (48.0 * ms * 3.0) as usize + 10]);
+        let covered = |y: f32| (level(y, 1.0) - 0.01) / 0.99;
+        let i = out.iter().position(|&y| covered(y) >= 0.632).unwrap();
+        let tau = (i + 1) as f64 / -(1.0 - covered(out[i])).ln();
+        let measured = tau / 48.0;
+        assert!(
+            (measured / ms as f64 - 1.0).abs() < 0.02,
+            "attack set {ms} ms, measured {measured} ms"
+        );
+    }
+
+    for ms in [10.0f32, 100.0, 1000.0] {
+        let config = linear(|s| {
+            s.threshold_db = -60.0;
+            s.kept_fraction = 0.0;
+            s.attack_ms = 1.0;
+            s.release_ms = ms;
+            s.hold_ms = 0.0;
+        });
+        let mut c = make(48_000, 1, config);
+        mono(&mut c, vec![1.0; 24_000]);
+        let out = mono(&mut c, vec![0.01; (48.0 * ms * 3.0) as usize + 10]);
+        let remaining = |y: f32| (level(y, 0.01) - 0.01) / 0.99;
+        let i = out.iter().position(|&y| remaining(y) <= 0.368).unwrap();
+        let tau = (i + 1) as f64 / -remaining(out[i]).ln();
+        let measured = tau / 48.0;
+        assert!(
+            (measured / ms as f64 - 1.0).abs() < 0.02,
+            "release set {ms} ms, measured {measured} ms"
+        );
+    }
+
+    // A 10 ms hold delays the release by 480 frames, then the release is
+    // timed from its end.
+    let config = linear(|s| {
+        s.threshold_db = -60.0;
+        s.kept_fraction = 0.0;
+        s.attack_ms = 1.0;
+        s.release_ms = 100.0;
+        s.hold_ms = 10.0;
+    });
+    let mut c = make(48_000, 1, config);
+    mono(&mut c, vec![1.0; 24_000]);
+    let out = mono(&mut c, vec![0.01; 19_200]);
+    let start = out.iter().position(|&y| y != out[0]).unwrap();
+    assert!((479..=481).contains(&start), "hold {start} frames");
+    let remaining = |y: f32| (level(y, 0.01) - 0.01) / 0.99;
+    let i = out.iter().position(|&y| remaining(y) <= 0.368).unwrap();
+    let tau = (i - start + 1) as f64 / -remaining(out[i]).ln();
+    let measured = tau / 48.0;
+    assert!(
+        (measured / 100.0 - 1.0).abs() < 0.02,
+        "release after hold: measured {measured} ms"
+    );
+}
+
+#[test]
+fn linear_excess_reads_the_key_with_its_gain() {
+    // T = 0.1 (-20 dBFS), kept 0.5: a level of 0.5 gives
+    // (0.1 + 0.5 * 0.4) / 0.5 = 0.6.
+    let config = linear(|s| {
+        s.threshold_db = -20.0;
+        s.kept_fraction = 0.5;
+        s.attack_ms = 1.0;
+        s.hold_ms = 0.0;
+    });
+    let want = 0.6;
+
+    let mut c = make(48_000, 1, config);
+    let out = keyed_mono(&mut c, vec![0.1; 9600], &vec![0.5; 9600]);
+    let got = out[9599] as f64 / 0.1f32 as f64;
+    assert!((got - want).abs() < 1e-4, "plain key: {got}");
+    let meter = c.gain_reduction_db() as f64;
+    assert!((meter + db(want)).abs() < 0.001, "meter {meter}");
+
+    // A key at 0.25 with +6.02 dB of key gain reads as 0.5.
+    let gained = edit(config, |s| s.key_gain_db = db(2.0) as f32);
+    let out = keyed_mono(&mut make(48_000, 1, gained), vec![0.1; 9600], &vec![0.25; 9600]);
+    let got = out[9599] as f64 / 0.1f32 as f64;
+    assert!((got - want).abs() < 1e-4, "gained key: {got}");
+
+    // Two key channels read as the larger magnitude each frame.
+    let mut x = vec![0.1f32; 9600];
+    make(48_000, 1, config)
+        .process_with_sidechain(&mut [&mut x[..]], &[&vec![-0.5; 9600][..], &vec![0.2; 9600][..]])
+        .unwrap();
+    let got = x[9599] as f64 / 0.1f32 as f64;
+    assert!((got - want).abs() < 1e-4, "two-channel key: {got}");
+}
+
+#[test]
+fn linear_excess_silent_detector_and_full_kept_fraction_never_compress() {
+    let mut x = noise(20_000, 120, 4.0);
+    x.extend([0.0, -0.0, 1e-40, -1e-40, f32::MAX, f32::MIN_POSITIVE]);
+    let silent = vec![0.0f32; x.len()];
+
+    // A silent key, at the lowest threshold and kept fraction 0, with and
+    // without hold and key gain.
+    for (hold_ms, key_gain_db) in [(0.0f32, 0.0f32), (10.0, 24.0)] {
+        let config = linear(|s| {
+            s.threshold_db = -60.0;
+            s.kept_fraction = 0.0;
+            s.hold_ms = hold_ms;
+            s.key_gain_db = key_gain_db;
+        });
+        let mut c = make(48_000, 1, config);
+        let y = keyed_mono(&mut c, x.clone(), &silent);
+        assert_eq!(bits(&y), bits(&x), "hold {hold_ms}, key gain {key_gain_db}");
+        assert_eq!(c.gain_reduction_db(), 0.0);
+    }
+
+    // Silent main input.
+    let mut c = make(48_000, 1, linear(|s| s.threshold_db = -60.0));
+    assert!(mono(&mut c, silent.clone()).iter().all(|&v| v == 0.0));
+    assert_eq!(c.gain_reduction_db(), 0.0);
+
+    // Kept fraction 1, unkeyed and with a loud key.
+    let full = linear(|s| {
+        s.threshold_db = -60.0;
+        s.kept_fraction = 1.0;
+    });
+    let mut c = make(48_000, 1, full);
+    assert_eq!(bits(&mono(&mut c, x.clone())), bits(&x));
+    assert_eq!(c.gain_reduction_db(), 0.0);
+    let loud = vec![100.0f32; x.len()];
+    let mut c = make(48_000, 1, edit(full, |s| s.key_gain_db = 24.0));
+    assert_eq!(bits(&keyed_mono(&mut c, x.clone(), &loud)), bits(&x));
+}
+
+#[test]
+fn new_settings_are_brought_into_range() {
+    let d = CompressorConfig::new();
+    assert_eq!(d.curve, CurveMode::Decibel);
+    assert_eq!(d.kept_fraction, 0.5);
+    assert_eq!(CurveMode::default(), CurveMode::Decibel);
+
+    let mut c = make(48_000, 1, base());
+    assert_eq!(c.curve(), CurveMode::Decibel);
+    assert_eq!(c.kept_fraction(), 0.5);
+    c.set_curve(CurveMode::LinearExcess);
+    assert_eq!(c.curve(), CurveMode::LinearExcess);
+
+    c.set_kept_fraction(0.3);
+    assert_eq!(c.kept_fraction(), 0.3);
+    c.set_kept_fraction(f32::NAN);
+    assert_eq!(c.kept_fraction(), 0.3);
+    for v in [-0.001, -1e9, f32::NEG_INFINITY] {
+        c.set_kept_fraction(v);
+        assert_eq!(c.kept_fraction(), 0.0);
+    }
+    c.set_kept_fraction(f32::NAN);
+    assert_eq!(c.kept_fraction(), 0.0);
+    for v in [1.001, 1e9, f32::INFINITY] {
+        c.set_kept_fraction(v);
+        assert_eq!(c.kept_fraction(), 1.0);
+    }
+    c.set_kept_fraction(f32::NAN);
+    assert_eq!(c.kept_fraction(), 1.0);
+
+    for (given, kept) in [(7.0f32, 1.0f32), (-2.0, 0.0), (f32::NAN, 0.5), (0.25, 0.25)] {
+        let c = make(48_000, 1, linear(|s| s.kept_fraction = given));
+        assert_eq!(c.kept_fraction(), kept, "given {given}");
+        assert_eq!(c.curve(), CurveMode::LinearExcess);
+    }
+}
+
+/// The default curve is untouched by the new settings, so its output stays
+/// bit-identical to 0.2.0 (see also the recorded hashes below).
+#[test]
+fn decibel_curve_ignores_the_new_settings() {
+    let x = stepped(30_000, 130, 3_000, &[0.05, 1.0, 0.3, 0.8]);
+    let key = stepped(30_000, 131, 2_000, &[1.0, 0.1, 0.6]);
+    let plain = mono(&mut make(48_000, 1, base()), x.clone());
+    let plain_keyed = keyed_mono(&mut make(48_000, 1, base()), x.clone(), &key);
+    for kept in [0.0f32, 1.0] {
+        let config = with(|s| s.kept_fraction = kept);
+        assert_eq!(bits(&mono(&mut make(48_000, 1, config), x.clone())), bits(&plain));
+        assert_eq!(
+            bits(&keyed_mono(&mut make(48_000, 1, config), x.clone(), &key)),
+            bits(&plain_keyed)
+        );
+    }
+
+    // Changed mid-stream.
+    let mut c = make(48_000, 1, base());
+    let mut y = mono(&mut c, x[..15_000].to_vec());
+    c.set_kept_fraction(0.0);
+    y.extend(mono(&mut c, x[15_000..].to_vec()));
+    assert_eq!(bits(&y), bits(&plain));
+
+    // A round trip through the other curve before any audio.
+    let mut c = make(48_000, 1, base());
+    c.set_curve(CurveMode::LinearExcess);
+    c.set_curve(CurveMode::Decibel);
+    assert_eq!(bits(&mono(&mut c, x.clone())), bits(&plain));
+
+    // Built on the other curve, switched, then reset.
+    let mut c = make(48_000, 1, linear(|_| {}));
+    mono(&mut c, x[..5_000].to_vec());
+    c.set_curve(CurveMode::Decibel);
+    c.reset();
+    assert_eq!(bits(&mono(&mut c, x.clone())), bits(&plain));
+}
+
+/// On a steady input, each frame's change in gain reduction after a switch
+/// stays within one step of the attack (as it grows) or the release (as it
+/// shrinks), and the gain settles where a fresh compressor would.
+#[test]
+fn switching_curve_or_kept_fraction_moves_the_gain_at_attack_and_release_rates() {
+    type Change = fn(&mut Compressor);
+    let start = with(|s| {
+        s.threshold_db = -40.0;
+        s.ratio = 20.0;
+        s.knee_db = 0.0;
+        s.attack_ms = 20.0;
+        s.release_ms = 200.0;
+        s.hold_ms = 10.0;
+        s.kept_fraction = 0.5;
+    });
+    let lin = edit(start, |s| s.curve = CurveMode::LinearExcess);
+    let gentle = edit(start, |s| {
+        s.ratio = 1.5;
+        s.kept_fraction = 0.0;
+    });
+    let cases: [(&str, CompressorConfig, Change, CompressorConfig); 6] = [
+        (
+            "decibel to linear",
+            start,
+            |c| c.set_curve(CurveMode::LinearExcess),
+            lin,
+        ),
+        (
+            "linear to decibel",
+            lin,
+            |c| c.set_curve(CurveMode::Decibel),
+            start,
+        ),
+        (
+            "gentle decibel to hard linear",
+            gentle,
+            |c| c.set_curve(CurveMode::LinearExcess),
+            edit(gentle, |s| s.curve = CurveMode::LinearExcess),
+        ),
+        (
+            "kept fraction down",
+            edit(lin, |s| s.kept_fraction = 1.0),
+            |c| c.set_kept_fraction(0.0),
+            edit(lin, |s| s.kept_fraction = 0.0),
+        ),
+        (
+            "kept fraction up",
+            edit(lin, |s| s.kept_fraction = 0.0),
+            |c| c.set_kept_fraction(1.0),
+            edit(lin, |s| s.kept_fraction = 1.0),
+        ),
+        (
+            "there and back",
+            start,
+            |c| {
+                c.set_curve(CurveMode::LinearExcess);
+                c.set_curve(CurveMode::Decibel);
+            },
+            start,
+        ),
+    ];
+
+    let take = |ms: f64| 1.0 - (-1.0 / (ms * 48.0)).exp();
+    // 0.5 is 34 dB over the threshold: no case reduces by more than that.
+    let largest = 40.0;
+    let rise = largest * take(20.0) + 1e-3;
+    let fall = largest * take(200.0) + 1e-3;
+    const BEFORE: usize = 24_000;
+    const AFTER: usize = 192_000;
+
+    for (name, config, change, last) in cases {
+        let mut c = make(48_000, 1, config);
+        let mut out = mono(&mut c, vec![0.5; BEFORE]).split_off(BEFORE - 1000);
+        change(&mut c);
+        out.extend(mono(&mut c, vec![0.5; AFTER]));
+
+        assert_no_step(name, &out);
+        let gr: Vec<f64> = out.iter().map(|&y| -db(y as f64 / 0.5)).collect();
+        for (i, w) in gr.windows(2).enumerate() {
+            let step = w[1] - w[0];
+            assert!(
+                step <= rise && -step <= fall,
+                "{name}: step of {step} dB at frame {i}"
+            );
+        }
+
+        let fresh = mono(&mut make(48_000, 1, last), vec![0.5; BEFORE + AFTER]);
+        let off = db(*out.last().unwrap() as f64 / *fresh.last().unwrap() as f64);
+        assert!(off.abs() < 0.05, "{name}: settled {off} dB away");
+    }
+}
+
+/// Counts allocator calls; locks and system calls are not observed by this
+/// check, but none of these calls take a lock or make a system call.
+#[test]
+fn linear_excess_calls_do_not_allocate() {
+    let mut c = make(48_000, 2, base());
+    let (mut l, mut r) = (noise(512, 140, 1.0), noise(512, 141, 1.0));
+    let key = noise(512, 142, 1.0);
+    let key2 = noise(512, 143, 0.5);
+
+    let before = ALLOCATOR_CALLS.with(|n| n.get());
+    let a = c.process(&mut [&mut l[..], &mut r[..]]);
+    c.set_curve(CurveMode::LinearExcess);
+    let b = c.process(&mut [&mut l[..], &mut r[..]]);
+    c.set_kept_fraction(0.1);
+    c.set_threshold_db(-30.0);
+    let d = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..]]);
+    c.set_key_gain_db(6.0);
+    let e = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key[..], &key2[..]]);
+    c.set_hold_ms(0.0);
+    c.set_attack_ms(3.0);
+    c.set_release_ms(300.0);
+    let f = c.process(&mut [&mut l[..], &mut r[..]]);
+    c.set_curve(CurveMode::Decibel);
+    let g = c.process(&mut [&mut l[..], &mut r[..]]);
+    c.set_curve(CurveMode::LinearExcess);
+    let meter = c.gain_reduction_db();
+    c.reset();
+    let h = c.process_with_sidechain(&mut [&mut l[..], &mut r[..]], &[&key2[..]]);
+    let after = ALLOCATOR_CALLS.with(|n| n.get());
+
+    assert!(a.is_ok() && b.is_ok() && d.is_ok() && e.is_ok());
+    assert!(f.is_ok() && g.is_ok() && h.is_ok());
+    assert!(meter >= 0.0);
+    assert_eq!(before, after);
+}
+
 // ---------- platforms and speed ----------
 
 /// Record the value once with portable maths on, then run this test on every
@@ -1377,6 +1845,40 @@ fn keyed_speed() {
             assert!(
                 keyed <= unkeyed * 1.2,
                 "{channels} ch, block {block}: keyed {keyed:.2} against unkeyed {unkeyed:.2}"
+            );
+        }
+    }
+}
+
+/// `cargo test --release --test compressor speed -- --ignored --nocapture`
+///
+/// The linear-excess curve costs at most 1.2 times the default curve per
+/// frame, with the same hold and the same input.
+#[test]
+#[ignore = "timing: run alone, in release"]
+fn linear_excess_speed() {
+    let config = with(|s| s.output_gain_db = -6.0);
+    let source = noise(491_520, 19, 1.0);
+    for channels in [1usize, 2] {
+        for block in [64usize, 128, 512] {
+            let decibel =
+                ns_per_frame_in_blocks(&mut make(48_000, channels, config), &source, block, false);
+            let linear = ns_per_frame_in_blocks(
+                &mut make(
+                    48_000,
+                    channels,
+                    edit(config, |s| s.curve = CurveMode::LinearExcess),
+                ),
+                &source,
+                block,
+                false,
+            );
+            println!(
+                "{channels} ch, block {block}: decibel {decibel:.2} ns/frame, linear excess {linear:.2} ns/frame"
+            );
+            assert!(
+                linear <= decibel * 1.2,
+                "{channels} ch, block {block}: linear excess {linear:.2} against decibel {decibel:.2}"
             );
         }
     }
