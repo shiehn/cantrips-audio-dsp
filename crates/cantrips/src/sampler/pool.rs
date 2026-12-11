@@ -127,6 +127,43 @@ impl<S: Source> Pool<S> {
         }
     }
 
+    /// Fades note `id` out over the steal fade, from `offset` frames into the
+    /// next block.
+    ///
+    /// - It works on one-shots, which ignore [`note_off`](Self::note_off).
+    /// - A pending note that would fade before it starts, or as it starts,
+    ///   never sounds.
+    /// - While it fades, the note counts as fading for the stealing rule. Then
+    ///   its source can be collected, like that of any note that has ended.
+    ///
+    /// Returns `false` and does nothing if `id` is not pending or sounding.
+    /// Nothing is allocated or dropped.
+    ///
+    /// ```
+    /// use cantrips::sampler::{Note, NoteId, Pool, SamplerConfig};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let hit = vec![0.5f32; 48_000];
+    /// let note = Note { one_shot: true, ..Note::DEFAULT };
+    /// let mut pool = Pool::new(48_000, 64, SamplerConfig::DEFAULT);
+    /// let _ = pool.note_on(NoteId(1), &hit[..], &note, 0).map_err(|r| r.error)?;
+    /// assert!(pool.fade_out(NoteId(1), 100));                                 // from frame 100
+    /// let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
+    /// pool.process(&mut [&mut left[..], &mut right[..]])?;
+    /// assert_eq!(left[99], 0.5);
+    /// assert_eq!(left[340], 0.0);                                             // 5 ms later
+    /// assert!(!pool.fade_out(NoteId(1), 0));                                  // it has ended
+    /// # Ok(()) }
+    /// ```
+    pub fn fade_out(&mut self, id: NoteId, offset: usize) -> bool {
+        match self.find(id) {
+            Some(k) => {
+                self.voices[k].fade_out(offset);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Glides note `id` to a pitch offset in semitones over `glide_ms`,
     /// starting at the next block.
     ///
@@ -215,6 +252,58 @@ impl<S: Source> Pool<S> {
             .iter_mut()
             .map(|v| v.drain_finished(&mut f))
             .sum()
+    }
+
+    /// Offers every parked source, and the sources of notes that have ended, to
+    /// `f`, one at a time, and returns how many `f` took.
+    ///
+    /// For the audio thread: `f` can push the sources into a bounded queue for
+    /// another thread to drop.
+    ///
+    /// - The order is that of [`drain_finished`](Self::drain_finished).
+    /// - If `f` returns `Err` with the source, the source goes back to the
+    ///   place it came from and draining stops, in every voice. The pool is
+    ///   then as if that source and the later ones had never been offered.
+    /// - Nothing is allocated or dropped here, whatever `f` returns.
+    ///
+    /// ```
+    /// use cantrips::sampler::{Note, NoteId, Pool, SamplerConfig};
+    /// # struct Ring<T> { items: Vec<T>, room: usize }
+    /// # impl<T> Ring<T> {
+    /// #     fn push(&mut self, value: T) -> Result<(), T> {
+    /// #         if self.items.len() == self.room { return Err(value); }
+    /// #         self.items.push(value);
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let click = vec![0.5f32; 100];
+    /// # let mut ring = Ring { items: Vec::with_capacity(2), room: 2 };
+    /// let mut pool = Pool::new(48_000, 64, SamplerConfig::DEFAULT);
+    /// for id in 0..3 {
+    ///     let _ = pool.note_on(NoteId(id), &click[..], &Note::DEFAULT, 0).map_err(|r| r.error)?;
+    /// }
+    /// let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
+    /// pool.process(&mut [&mut left[..], &mut right[..]])?;
+    ///
+    /// // On the audio thread, once per block (the ring's push returns the value when full):
+    /// let moved = pool.try_drain_finished(|s| ring.push(s));
+    /// assert_eq!(moved, 2);                                                   // the ring is full
+    /// # ring.items.clear();
+    /// // Once the other thread has emptied the ring:
+    /// assert_eq!(pool.try_drain_finished(|s| ring.push(s)), 1);
+    /// # Ok(()) }
+    /// ```
+    pub fn try_drain_finished(&mut self, mut f: impl FnMut(S) -> Result<(), S>) -> usize {
+        let mut n = 0;
+        for v in self.voices.iter_mut() {
+            let (moved, refused) = v.try_drain(&mut f);
+            n += moved;
+            if refused {
+                break;
+            }
+        }
+        n
     }
 
     /// Returns every voice to the fresh state. This **drops** every source,

@@ -218,23 +218,57 @@ impl<S: Source> Voice<S> {
     ///
     /// Nothing is dropped here. On the audio thread, `f` can push the sources
     /// into a preallocated queue for another thread to drop.
+    /// For a queue that can be full, see
+    /// [`try_drain_finished`](Self::try_drain_finished).
     pub fn drain_finished(&mut self, mut f: impl FnMut(S)) -> usize {
-        let mut n = 0;
-        for slot in &mut self.parked {
-            if let Some(s) = slot.take() {
-                f(s);
-                n += 1;
-            }
-        }
-        for p in &mut self.players {
-            if !p.is_active()
-                && let Some(s) = p.take_source()
-            {
-                f(s);
-                n += 1;
-            }
-        }
-        n
+        self.try_drain_finished(|s| {
+            f(s);
+            Ok(())
+        })
+    }
+
+    /// Offers every parked source, and the sources of notes that have ended, to
+    /// `f`, one at a time, and returns how many `f` took.
+    ///
+    /// For the audio thread: `f` can push the sources into a bounded queue for
+    /// another thread to drop.
+    ///
+    /// - The order is that of [`drain_finished`](Self::drain_finished).
+    /// - If `f` returns `Err` with the source, the source goes back to the
+    ///   place it came from and draining stops. The voice is then as if that
+    ///   source and the later ones had never been offered.
+    /// - Nothing is allocated or dropped here, whatever `f` returns.
+    ///
+    /// ```
+    /// use cantrips::sampler::{Note, SamplerConfig, Voice};
+    /// # struct Ring<T> { items: Vec<T>, room: usize }
+    /// # impl<T> Ring<T> {
+    /// #     fn push(&mut self, value: T) -> Result<(), T> {
+    /// #         if self.items.len() == self.room { return Err(value); }
+    /// #         self.items.push(value);
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let sound = vec![0.25f32; 100];
+    /// # let mut ring = Ring { items: Vec::with_capacity(1), room: 1 };
+    /// let mut voice = Voice::new(48_000, SamplerConfig::DEFAULT);
+    /// for _ in 0..2 {
+    ///     let _ = voice.start(&sound[..], &Note::DEFAULT, 0).map_err(|r| r.error)?;
+    /// }
+    /// let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
+    /// voice.process(&mut [&mut left[..], &mut right[..]])?;
+    ///
+    /// // On the audio thread, once per block (the ring's push returns the value when full):
+    /// let moved = voice.try_drain_finished(|s| ring.push(s));
+    /// assert_eq!(moved, 1);                                             // the ring is full
+    /// # ring.items.clear();
+    /// // Once the other thread has emptied the ring:
+    /// assert_eq!(voice.try_drain_finished(|s| ring.push(s)), 1);
+    /// # Ok(()) }
+    /// ```
+    pub fn try_drain_finished(&mut self, f: impl FnMut(S) -> Result<(), S>) -> usize {
+        self.try_drain(f).0
     }
 
     /// Returns to the fresh state. This **drops** every source the voice
@@ -259,6 +293,35 @@ impl<S: Source> Voice<S> {
                 p.render(l, r);
             }
         }
+    }
+
+    /// Offers finished sources to `f` until it refuses one, which goes back to
+    /// its place. Returns how many `f` took, and whether it refused one.
+    pub(crate) fn try_drain(&mut self, mut f: impl FnMut(S) -> Result<(), S>) -> (usize, bool) {
+        let mut n = 0;
+        for slot in &mut self.parked {
+            if let Some(s) = slot.take() {
+                if let Err(s) = f(s) {
+                    *slot = Some(s);
+                    return (n, true);
+                }
+                n += 1;
+            }
+        }
+        for p in &mut self.players {
+            if !p.is_active()
+                && let Some(s) = p.take_source()
+            {
+                if let Err(s) = f(s) {
+                    // The slot goes back to what it was: an ended note.
+                    p.source = Some(s);
+                    p.phase = Phase::Finished;
+                    return (n, true);
+                }
+                n += 1;
+            }
+        }
+        (n, false)
     }
 
     /// The current note slot.

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- `Pool::fade_out`, which fades one note out by its id over the steal fade,
+  from a frame offset into the next block. It also stops a one-shot, which
+  ignores `note_off`. It returns `false` and does nothing if the id is not
+  pending or sounding.
+- `Voice::try_drain_finished` and `Pool::try_drain_finished`, which offer
+  finished sources one at a time, in the order of `drain_finished`, to a
+  function that can refuse one. A refused source goes back to its place,
+  draining stops, and the number moved so far is returned. Nothing is
+  allocated or dropped, so the audio thread can move sources into a bounded
+  queue that hands a value back when it is full.
+
+Output of the existing calls is bit-identical to 0.4.0.
+
 ## 0.4.0
 
 ### Added

@@ -11,7 +11,7 @@ use cantrips::sampler::{
     CrossfadeShape, Envelope, Interpolation, Loop, LoopMode, Note, NoteId, NoteOn, Pool, Region,
     SamplerConfig, Source, Voice,
 };
-use sampler_util::{RATE, noise, sine, start};
+use sampler_util::{RATE, noise, on, sine, start};
 
 const BLOCKS: [usize; 3] = [7, 128, 1_000];
 
@@ -167,6 +167,43 @@ fn retriggers_and_fades_do_not_depend_on_block_size() {
     assert!(busy(&reference));
     for block in BLOCKS {
         assert_same(&reference, &run(block), &format!("block {block}"));
+    }
+}
+
+#[test]
+fn a_fade_by_id_does_not_depend_on_block_size() {
+    const TOTAL: usize = 4_096;
+    let sound = stereo_sound();
+    let note = Note {
+        key: 64.0,
+        ..Note::DEFAULT
+    };
+    let one_shot = Note {
+        one_shot: true,
+        ..note
+    };
+    let run = |block: usize| {
+        let mut pool: Pool<&Snd> = Pool::new(RATE, 4, SamplerConfig::DEFAULT);
+        on(&mut pool, 1, &sound, &note, 0);
+        on(&mut pool, 2, &sound, &one_shot, 90);
+        on(&mut pool, 3, &sound, &one_shot, 0);
+        // Carried over many blocks.
+        assert!(pool.fade_out(NoteId(1), 1_500));
+        assert!(pool.fade_out(NoteId(2), 700));
+        let mut now = 0;
+        render_blocks(TOTAL, block, |l, r| {
+            if now == 1_024 && !l.is_empty() {
+                assert!(pool.fade_out(NoteId(3), 300));
+            }
+            now += l.len();
+            pool.process(&mut [l, r]).expect("process")
+        })
+    };
+    let reference = run(1);
+    assert!(busy(&reference), "the reference is silent");
+    assert!(reference.0[1_740..].iter().all(|&x| x == 0.0));
+    for block in [64, 512] {
+        assert_same(&reference, &run(block), &format!("fade, block {block}"));
     }
 }
 

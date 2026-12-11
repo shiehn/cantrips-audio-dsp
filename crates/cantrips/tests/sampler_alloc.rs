@@ -9,7 +9,9 @@
 //! - processing, note on and off, stealing, duplicate ids and choke groups;
 //! - velocity 0, errors and a full parking area;
 //! - glides, the all-off calls and readings;
-//! - `drain_finished` into a preallocated vector.
+//! - fades by id;
+//! - `drain_finished` into a preallocated vector, and `try_drain_finished`
+//!   into one that fills up.
 //!
 //! Sources count their own drops.
 
@@ -300,6 +302,86 @@ fn audio_thread_calls_neither_allocate_nor_drop() {
         created,
         "every source is dropped exactly once"
     );
+}
+
+#[test]
+fn fades_by_id_and_refusing_drains_neither_allocate_nor_drop() {
+    const ROOM: usize = 5;
+    let drops = counter();
+    let data = leak(dc(20_000, 0.5));
+    let one_shot = Note {
+        one_shot: true,
+        ..Note::DEFAULT
+    };
+    let layers = [one_shot, Note::DEFAULT, Note::DEFAULT];
+    let mut pool: Pool<Tracked> = Pool::new(RATE, 4, SamplerConfig::DEFAULT);
+    let mut voice: Voice<Tracked> = Voice::new(RATE, SamplerConfig::DEFAULT);
+    let mut queue: Vec<Tracked> = Vec::with_capacity(ROOM);
+    let mut taken: Vec<Tracked> = Vec::with_capacity(256);
+    let mut kept: Vec<Tracked> = Vec::with_capacity(256);
+    let (mut l, mut r) = (vec![0.0f32; 500], vec![0.0f32; 500]);
+
+    let ((created, faded, moved, refused), allocs, frees) = audio_thread(|| {
+        let (mut created, mut faded, mut moved, mut refused) = (0usize, 0usize, 0usize, 0usize);
+        for round in 0..9u64 {
+            // Three layers, each faded out by its id.
+            for (layer, note) in (0u64..).zip(&layers) {
+                let id = NoteId(round * 3 + layer);
+                created += 1;
+                let result = pool.note_on(id, Tracked::mono(data, drops), note, 0);
+                assert!(keep(result, &mut kept));
+                faded += usize::from(pool.fade_out(id, 100));
+            }
+            assert!(!pool.fade_out(NoteId(9_999), 0));
+            pool.process(&mut [&mut l[..], &mut r[..]])
+                .expect("process");
+            // The queue is emptied every third round only, so it fills up.
+            moved += pool.try_drain_finished(|s| {
+                if queue.len() < ROOM {
+                    queue.push(s);
+                    Ok(())
+                } else {
+                    refused += 1;
+                    Err(s)
+                }
+            });
+            if round % 3 == 2 {
+                taken.append(&mut queue);
+            }
+
+            // A voice whose drain refuses in every other round.
+            created += 1;
+            let result = voice.start(Tracked::mono(data, drops), &one_shot, 0);
+            assert!(keep(result, &mut kept));
+            voice.fade_out(100);
+            voice
+                .process(&mut [&mut l[..], &mut r[..]])
+                .expect("process");
+            if round % 2 == 0 {
+                assert_eq!(voice.try_drain_finished(Err), 0);
+            } else {
+                moved += voice.try_drain_finished(|s| {
+                    taken.push(s);
+                    Ok(())
+                });
+            }
+        }
+        (created, faded, moved, refused)
+    });
+
+    assert_eq!((allocs, frees), (0, 0));
+    assert_eq!(count(drops), 0, "sources dropped on the audio thread");
+    assert_eq!(faded, 27, "every layer fades, one-shots included");
+    assert!(refused > 0, "the queue was never full");
+    assert_eq!(moved, queue.len() + taken.len());
+
+    // Off the audio thread.
+    drop(queue);
+    drop(taken);
+    assert_eq!(count(drops), moved);
+    pool.reset();
+    voice.reset();
+    assert_eq!(count(drops), created, "each source is dropped once");
 }
 
 #[test]

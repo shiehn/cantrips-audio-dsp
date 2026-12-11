@@ -62,12 +62,16 @@
 //!   whose notes have ended, and return how many were dropped. Call them off
 //!   the audio thread, or use `drain_finished` to move the sources somewhere
 //!   else without dropping them.
+//!   On the audio thread, use `try_drain_finished` to move them into a bounded
+//!   queue. A source the queue refuses goes back to its place, and draining
+//!   stops until the next call.
 //! - **When parking is full.** A start that would need a parking place is
 //!   refused with [`SamplerError::ParkingFull`] and the source is handed back.
 //!   A pool first tries every other voice.
 //! - **What never drops.** `process`, `mix`, `note_on`, `note_off`, `start`,
-//!   `release`, `fade_out`, `set_bend`, `all_notes_off`, `all_sound_off` and
-//!   the readings never drop a source.
+//!   `release`, [`Voice::fade_out`], [`Pool::fade_out`], `set_bend`,
+//!   `all_notes_off`, `all_sound_off`, `try_drain_finished` and the readings
+//!   never drop a source.
 //! - **What may drop.** `reset` and converting a [`Rejected`] into a
 //!   [`SamplerError`] may drop.
 //!
@@ -157,7 +161,7 @@
 //!
 //! - **Edge fade.** A region edge that cuts into the sound fades in or out
 //!   over `edge_fade_ms` of output time at the note's starting pitch.
-//! - **Steal fade.** Stolen, replaced and choked notes fade over
+//! - **Steal fade.** Stolen, replaced, choked and faded-out notes fade over
 //!   `steal_fade_ms`, and so does `all_sound_off`.
 //! - **Loop crossfade.** A loop may crossfade the frames just before its end
 //!   with the frames just before its start: linear for correlated material,
