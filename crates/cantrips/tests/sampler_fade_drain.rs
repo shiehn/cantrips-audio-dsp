@@ -84,6 +84,8 @@ fn fade_out_ends_a_releasing_note() {
     let mut q = Pool::new(RATE, 4, DEFAULT);
     for pool in [&mut p, &mut q] {
         on(pool, 1, &sound[..], &note, 0);
+        // Released once it sounds: a note off on its start frame silences it.
+        let _ = pool_out(pool, 128, 128);
         assert!(pool.note_off(NoteId(1), 0));
         let _ = pool_out(pool, 500, 128);
     }
