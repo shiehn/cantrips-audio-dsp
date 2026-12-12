@@ -9,6 +9,7 @@
 
 pub mod biquad;
 pub mod compressor;
+pub mod delay;
 pub mod gain;
 pub mod limiter;
 pub mod math;
