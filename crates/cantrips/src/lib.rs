@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod biquad;
 pub mod compressor;
 pub mod gain;
 pub mod limiter;
